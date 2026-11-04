@@ -1,0 +1,5 @@
+/* Shrink QEMU virt SRAM so the kernel image and stack stay inside the
+ * cluster fast-memory window [0x80000000, 0x80200000). */
+&ram0 {
+	reg = <0x80000000 0x00200000>;
+};
