@@ -1012,7 +1012,7 @@ namespace TT_IOMMU
     {
       if (not pmpEnabled_)
         return true;
-      Pmp pmp = pmpMgr_.getPmp(PrivilegeMode::Supervisor, addr);
+      Pmp pmp = pmpMgr_.getPmp(PrivilegeMode::Supervisor, addr, 8 /*size*/);
       return pmp.isRead();
     }
 
@@ -1021,7 +1021,7 @@ namespace TT_IOMMU
     {
       if (not pmpEnabled_)
         return true;
-      const Pmp& pmp = pmpMgr_.getPmp(PrivilegeMode::Supervisor, addr);
+      const Pmp& pmp = pmpMgr_.getPmp(PrivilegeMode::Supervisor, addr, 8 /*size*/);
       return pmp.isWrite();
     }
 
@@ -1030,7 +1030,7 @@ namespace TT_IOMMU
     {
       if (not pmpEnabled_)
         return true;
-      const Pmp& pmp = pmpMgr_.getPmp(PrivilegeMode::Supervisor, addr);
+      const Pmp& pmp = pmpMgr_.getPmp(PrivilegeMode::Supervisor, addr, 4 /*size*/);
       return pmp.isExec();
     }
 
@@ -1258,12 +1258,12 @@ namespace TT_IOMMU
     /// Helper to the translate method. Collect the PBMT of the implicit access
     /// translations done by stage1Translate. This is a no-op if info is the null pointer.
     /// Collected PBMTs are appended to the given vector.
-    void getStage1Pbmts(std::vector<PbmtInfo>* info, bool stage1Ok);
+    void getStage1Pbmts(std::vector<PbmtInfo>* info, bool stage1Ok, unsigned cause);
 
     /// Helper to the translate method. Collect the PBMT of the stage2Translate.  This is
     /// a no-op if info is the null pointer. Collected PBMT is appended to the given
     /// vector.
-    void getStage2Pbmt(std::vector<PbmtInfo>* info, IosatpMode s1Mode);
+    void getStage2Pbmt(std::vector<PbmtInfo>* info, IosatpMode s1Mode, uint64_t spa);
 
     /// Helper to translate. Does translation but does not report fault cause on fail,
     /// instead, it sets cause and dtf to DC.tc.DTF.

@@ -32,7 +32,7 @@ Mcm<URV>::Mcm(unsigned hartCount, unsigned pageSize, unsigned lineSize)
   ppoEnabled_.resize(PpoRule::Limit, true);
 
   // Currently Io PPO is disabled by default.
-  ppoEnabled_.at(unsigned(PpoRule::Io)) = false;
+  ppoEnabled_.at(unsigned(PpoRule::Io)) = true;
 }
 
 
@@ -894,6 +894,13 @@ Mcm<URV>::setProducerTime(const Hart<URV>& hart, McmInstr& instr)
 	  instr.ixProdTimes_.at(active++) = McmInstr::VecProdTime{ixReg, producer, time};
         }
     }
+
+  if (di.instId() == InstId::cbo_zero)
+    {
+      unsigned addrReg = effectiveRegIx(di, 0);  // Addr reg is operand 0 of instr.
+      instr.addrProducer_ = regProducer.at(addrReg);
+      instr.addrTime_ = regTime.at(addrReg);
+    }
 }
 
 
@@ -1058,11 +1065,15 @@ Mcm<URV>::bypassOp(Hart<URV>& hart, uint64_t time, uint64_t tag, uint64_t pa,
       if (isEnabled(PpoRule::R6))
 	result = ppoRule6(hart, *instr) and result;
 
+      if (isEnabled(PpoRule::R7))
+	result = ppoRule7(hart, *instr) and result;
+
       if (instr->di_.extension() == RvExtension::Zicbom)
         result = checkCmo(hart, *instr) and result;
     }
-  // else if (instr->isRetired())
-  // result = checkWriteOpAddr(*instr, op) and result;
+
+  if (instr->isRetired())
+    result = checkWriteOpAddr(*instr, op) and result;
 
   return result;
 }
@@ -1199,26 +1210,44 @@ Mcm<URV>::retireCmo(Hart<URV>& hart, McmInstr& instrB)
 
   if (id == InstId::cbo_zero)
     {
+      setProducerTime(hart, instrB);
       instrB.isStore_ = true;  // To enable forwarding
       instrB.complete_ = checkStoreComplete(hartIx, instrB);
-      if (instrB.complete_)
+
+      bool result = true;
+      if (not instrB.complete_)
         {
-          undrained.erase(instrB.tag_);
-          if (isEnabled(PpoRule::R1))
-	    return ppoRule1(hart, instrB);
+          undrained.insert(instrB.tag_);
         }
       else
-        undrained.insert(instrB.tag_);
-    }
-  else
-    {
-      // cbo.clean/flush/inval must complete before retire.
-      instrB.complete_ = checkStoreComplete(hartIx, instrB);
-      if (not instrB.complete_)
-        std::cerr << "Warning: hart-id=" << hart.hartId() << " tag=" << instrB.tag_
-                  << " CMO instruction retires before it is complete (no bypass op seen)\n";
+        {
+          undrained.erase(instrB.tag_);
+
+          if (isEnabled(PpoRule::R1))
+            result = ppoRule1(hart, instrB) and result;
+          if (isEnabled(PpoRule::R4))
+            result = ppoRule4(hart, instrB) and result;
+          if (isEnabled(PpoRule::R5))
+            result = ppoRule5(hart, instrB) and result;
+          if (isEnabled(PpoRule::R9))
+            result = ppoRule9(hart, instrB) and result;
+        }
+      return result;
     }
 
+  // cbo.clean/flush/inval must complete before retire.
+  instrB.complete_ = checkStoreComplete(hartIx, instrB);
+  if (instrB.complete_)
+    {
+      if (not checkCmo(hart, instrB))
+        return false;
+      if (isEnabled(PpoRule::R1))
+        return ppoRule1(hart, instrB);
+      return true;
+    }
+
+  std::cerr << "Warning: hart-id=" << hart.hartId() << " tag=" << instrB.tag_
+            << " CMO instruction retires before it is complete (no bypass op seen)\n";
   return true;
 }
 
@@ -3762,13 +3791,48 @@ Mcm<URV>::ppoRule1(unsigned hartId, const McmInstr& instrA, const MemoryOp& opA,
 
   assert(instrA.isRetired());
 
+  // Is A cbo.flush/inval/clean. If so, check B ops against whole line of A.
+  bool acbom = (instrA.di_.extension() == RvExtension::Zicbom);
+  uint64_t alow = lineNum(opA.pa_) * mergeBufferLineSize();
+  uint64_t ahigh = alow + mergeBufferLineSize();
+
+  // Is B cbo.flush/inval/clean.
+  bool bcbom = (instrB.di_.extension() == RvExtension::Zicbom);
+  if (bcbom)
+    {
+      if (instrB.memOps_.empty())
+        return true;
+
+      const auto& opB = sysMemOps_.at(instrB.memOps_.at(0));
+      uint64_t blow = lineNum(opB.pa_) * mergeBufferLineSize();
+      uint64_t bhigh = blow + mergeBufferLineSize();
+      if (acbom)
+        {
+          if (alow != blow or opA.time_ < opB.time_)
+            return true;  // No overlap or in-order.
+          printPpo1Error(hartId, instrA.tag_, instrB.tag_, opA.time_, opB.time_, blow);
+          return false;
+        }
+
+      if (opA.pa_ + opA.size_ < blow  or opA.pa_ >= bhigh)
+        return true;
+
+      printPpo1Error(hartId, instrA.tag_, instrB.tag_, opA.time_, opB.time_, opA.pa_);
+      return false;
+    }
+
   // Check memory ops of B overlapping opA.
   for (unsigned i = 0; i < instrB.memOps_.size(); ++i)
     {
       auto opIx = instrB.memOps_.at(i);
       const auto& opB = sysMemOps_.at(opIx);
 
-      if (not opA.overlaps(opB))
+      if (acbom)
+        {
+          if (opB.pa_ + opB.size_ <= alow  or  opB.pa_ >= ahigh)
+            continue;
+        }
+      else if (not opA.overlaps(opB))
 	continue;
 
       uint64_t ta = opA.time_;
@@ -3793,6 +3857,10 @@ Mcm<URV>::ppoRule1(Hart<URV>& hart, const McmInstr& instrB) const
 
   if (not instrB.complete_)
     return true;  // We will try again when B is complete.
+
+  // Check store-vector-indexed element to element re-ordering.
+  if (instrB.di_.isVectorStoreIndexed() and not ppoRule1VecStIx(hart, instrB))
+    return false;
 
   auto hartIx = hart.sysHartIndex();
   const auto& instrVec = hartData_.at(hartIx).instrVec_;
@@ -3847,6 +3915,10 @@ Mcm<URV>::ppoRule2(Hart<URV>& hart, const McmInstr& instrB) const
   // Instruction B must be a load/AMO instruction.
   if (not instrB.isLoad_)
     return true;  // NA: B is not a load.
+
+  // Check load-vector-indexed element to element re-ordering.
+  if (instrB.di_.isVectorLoadIndexed() and not ppoRule2VecLdIx(hart, instrB))
+    return false;
 
   auto earlyB = effectiveMinTime(hart, instrB);
 
@@ -3914,6 +3986,141 @@ Mcm<URV>::ppoRule2(Hart<URV>& hart, const McmInstr& instrB) const
 		}
 	    }
 	}
+    }
+
+  return true;
+}
+
+
+template <typename URV>
+bool
+Mcm<URV>::ppoRule2VecLdIx(Hart<URV>& hart, const McmInstr& instrB) const
+{
+  // Only indexed-ordered loads (mop == 3) obey RVWMO at the element level. Element
+  // operations of other vector loads are unordered within the instruction.
+  unsigned mop = (instrB.di_.inst() >> 26) & 3;
+  if (not instrB.di_.isVectorLoadIndexed() or mop != 3)
+    return true;  // NA.
+
+  bool ordered = true;
+  for (size_t i = 1; i < instrB.memOps_.size() and ordered; ++i)
+    {
+      const auto& prevOp = sysMemOps_.at(instrB.memOps_.at(i-1));
+      const auto& op = sysMemOps_.at(instrB.memOps_.at(i));
+      if (op.elemIx_ < prevOp.elemIx_)
+        ordered = false;
+    }
+
+  if (ordered)
+    return true;
+
+  // Elements are not ordered. Fail if a later element read a byte before an earlier
+  // element read that same byte and a write from another hart to that byte occurred
+  // between the two reads (the two elements would then return values written by
+  // different memory operations).
+  unsigned hartIx = hart.sysHartIndex();
+  const auto& memOps = instrB.memOps_;
+
+  for (size_t i = 0; i < memOps.size(); ++i)
+    {
+      const auto& hiOp = sysMemOps_.at(memOps.at(i));  // Performed first.
+      if (hiOp.isCanceled())
+        continue;
+
+      for (size_t j = i + 1; j < memOps.size(); ++j)
+        {
+          const auto& loOp = sysMemOps_.at(memOps.at(j));  // Performed second.
+          if (loOp.isCanceled() or loOp.elemIx_ >= hiOp.elemIx_ or not loOp.overlaps(hiOp))
+            continue;
+
+          uint64_t start = std::max(loOp.pa_, hiOp.pa_);
+          uint64_t end = std::min(loOp.pa_ + loOp.size_, hiOp.pa_ + hiOp.size_);
+
+          for (uint64_t addr = start; addr < end; ++addr)
+            {
+              uint64_t hiTime = hiOp.time_ + hiOp.fwOffset_.at(addr - hiOp.pa_);
+              uint64_t loTime = loOp.time_ + loOp.fwOffset_.at(addr - loOp.pa_);
+              if (hiTime >= loTime)
+                continue;
+
+              for (uint64_t ix = memOps.at(i); ix <= memOps.at(j); ++ix)
+                {
+                  const MemoryOp& remoteOp = sysMemOps_.at(ix);
+                  if (remoteOp.isCanceled() or remoteOp.hartIx_ == hartIx or remoteOp.isRead_
+                      or not remoteOp.overlaps(addr))
+                    continue;
+
+                  auto rot = remoteOp.time_;
+                  if (hiTime <= rot and rot <= loTime)
+                    {
+                      cerr << (ppoWarn_ ? "Warning: " : "Error: ")
+                           << "PPO Rule 2 failed: hart-id=" << hart.hartId()
+                           << " tag=" << instrB.tag_ << " elem1=" << loOp.elemIx_
+                           << " elem2=" << hiOp.elemIx_ << " store-tag=" << remoteOp.tag_
+                           << " store-hart=" << unsigned(remoteOp.hartIx_)
+                           << " time1=" << loTime << " time2=" << hiTime
+                           << " store-time=" << rot
+                           << " addr=0x" << std::hex << addr << std::dec << '\n';
+                      return ppoWarn_;
+                    }
+                }
+            }
+        }
+    }
+
+  return true;
+}
+
+
+template <typename URV>
+bool
+Mcm<URV>::ppoRule1VecStIx(Hart<URV>& hart, const McmInstr& instrB) const
+{
+  // Only indexed-ordered stores (mop == 3) obey RVWMO at the element level. Element
+  // operations of other vector loads are unordered within the instruction.
+  unsigned mop = (instrB.di_.inst() >> 26) & 3;
+  if (not instrB.di_.isVectorStoreIndexed() or mop != 3)
+    return true;  // NA.
+
+  bool ordered = true;
+  for (size_t i = 1; i < instrB.memOps_.size() and ordered; ++i)
+    {
+      const auto& prevOp = sysMemOps_.at(instrB.memOps_.at(i-1));
+      const auto& op = sysMemOps_.at(instrB.memOps_.at(i));
+      if (op.elemIx_ < prevOp.elemIx_)
+        ordered = false;
+    }
+
+  if (ordered)
+    return true;
+
+  // Elements are not ordered. Fail if a later element write happens before an earlier
+  // overlapping element write.
+  const auto& memOps = instrB.memOps_;
+
+  for (size_t i = 0; i < memOps.size(); ++i)
+    {
+      const auto& hiOp = sysMemOps_.at(memOps.at(i));  // Performed first.
+      if (hiOp.isCanceled())
+        continue;
+
+      for (size_t j = i + 1; j < memOps.size(); ++j)
+        {
+          const auto& loOp = sysMemOps_.at(memOps.at(j));  // Performed second.
+          if (loOp.isCanceled() or loOp.elemIx_ >= hiOp.elemIx_ or not loOp.overlaps(hiOp))
+            continue;
+
+          if (hiOp.time_ >= loOp.time_)
+            continue;
+
+          cerr << (ppoWarn_ ? "Warning: " : "Error: ")
+               << "PPO Rule 1 failed: hart-id=" << hart.hartId()
+               << " tag=" << instrB.tag_ << " elem1=" << loOp.elemIx_
+               << " elem2=" << hiOp.elemIx_
+               << " time1=" << loOp.time_ << " time2=" << hiOp.time_
+               << " addr=0x" << std::hex << loOp.pa_ << std::dec << '\n';
+          return ppoWarn_;
+        }
     }
 
   return true;
@@ -4264,7 +4471,7 @@ Mcm<URV>::ppoRule4(Hart<URV>& hart, const McmInstr& instrB) const
 	continue;
       if (instr.retireTime_ < earlyB)
 	break;
-      if (instr.di_.isFence())
+      if (instr.di_.isFence() or instr.di_.isFenceTso())
 	fences.push_back(tag);
     }
   if (fences.empty())
@@ -4350,7 +4557,7 @@ Mcm<URV>::ppoRule4(Hart<URV>& hart, const McmInstr& instrB) const
                 }
 
               // Successor performs before predecessor -- Allow if successor is a load
-              // and there is no store from another hart to the same cache line.
+              // and there is no sc/amo from another hart to the same cache line.
               bool fail = true;
               unsigned ohx = hartIx;  // Other hart index
               uint64_t oht = 0;  // Time of write op from other hart.
@@ -4359,20 +4566,10 @@ Mcm<URV>::ppoRule4(Hart<URV>& hart, const McmInstr& instrB) const
                   fail = false;
 
                   // Check at byte level.
-                  for (unsigned i = 0; i < aOp.size_ and not fail; ++i)
+                  for (unsigned i = 0; i < bOp.size_ and not fail; ++i)
                     {
-                      uint64_t addr = aOp.pa_ + i;
-                      if (not bOp.overlaps(addr))
-                        continue;
-                      predTime = aOp.forwardTime(addr);  // Predecessor byte time
+                      uint64_t addr = bOp.pa_ + i;
                       succTime = bOp.forwardTime(addr);
-
-                      // If we forward from a store before the fence, we want the original
-                      // time and not the forward time of the read op. Basically, we do
-                      // not want forwarding across a fence if there is a write from
-                      // another hart.
-                      if (predWrite and bOp.forwardingStore(addr) < fenceTag)
-                        succTime = bOp.time_;
 
                       if (predTime < succTime)
                         continue;
@@ -4438,8 +4635,10 @@ Mcm<URV>::ppoRule5(Hart<URV>& hart, const McmInstr& instrA, const McmInstr& inst
   if (not hasAcquire)
     return true;
 
-  if (instrA.di_.isAmo() and not instrA.di_.isAmocas())
-    return instrA.memOps_.size() == 2; // Fail if != 2: Incomplete AMO might finish afrer B
+  bool failedAmocas = instrA.di_.isAmocas() and instrA.isStore_;
+  if (instrA.di_.isAmo() and not failedAmocas)
+    if (instrA.memOps_.size() != 2)
+      return false; // Fail if != 2: Incomplete AMO might finish afrer B
 
   if (not instrA.complete_)
     return false; // Incomplete store might finish after B
@@ -4452,8 +4651,19 @@ Mcm<URV>::ppoRule5(Hart<URV>& hart, const McmInstr& instrA, const McmInstr& inst
 
   auto hartIx = hart.sysHartIndex();
 
-  // B performs before A -- Allow if there is no write from another hart, overlapping line
-  // of B, at time between times of A and B.
+  // B performs before A -- Allow if A is a load there is no write from another hart,
+  // overlapping line of B, at time between times of A and B.
+  if (not instrB.isLoad_)
+    return false;
+
+  if (instrB.isStore_)
+    for (auto opIx : instrB.memOps_)
+      {
+        auto wop = sysMemOps_.at(opIx);
+        if (not wop.isRead_ and wop.time_ <= timeA)
+          return false;
+      }
+
   for (size_t ix = sysMemOps_.size(); ix != 0; ix--)
     {
       const auto& op = sysMemOps_.at(ix-1);
@@ -4599,7 +4809,8 @@ Mcm<URV>::ppoRule6(Hart<URV>& hart, const McmInstr& instrA, const McmInstr& inst
 
   assert(instrA.isRetired());
 
-  if (instrA.di_.isAmo() and not instrA.di_.isAmocas())
+  bool failedAmocas = instrA.di_.isAmocas() and instrA.isStore_;
+  if (instrA.di_.isAmo() and not failedAmocas)
     if (instrA.memOps_.size() != 2)
       return false; // Fail if incomplete AMO (finishes afrer B).
 
@@ -4709,7 +4920,8 @@ Mcm<URV>::ppoRule7(const McmInstr& instrA, const McmInstr& instrB) const
   if (not aHasRc or not bHasRc)
     return true;
 
-  if (instrA.di_.isAmo() and not instrA.di_.isAmocas())
+  bool failedAmocas = instrA.di_.isAmocas() and instrA.isStore_;
+  if (instrA.di_.isAmo() and not failedAmocas)
     if (instrA.memOps_.size() != 2)
       return false; // Fail if incomplete AMO (finishes afrer B).
 
@@ -4724,9 +4936,10 @@ Mcm<URV>::ppoRule7(const McmInstr& instrA, const McmInstr& instrB) const
   if (atime < btime)
     return true;  // A finishes before B
 
-  // B performs before A -- Allow if B is a load and there is no write from another hart,
-  // overlapping line of B, at time between the times of A and B.
-  if (not instrB.di_.isLoad() or instrB.di_.isVectorLoad())
+  // B performs before A -- Allow if B is a load and
+  // 1. There is no write from another hart, overlapping the line of B, at time between the times of A and B.
+  // 2. And, there is no write from the same hart for an instruction after B in program order.
+  if (not instrB.di_.isLoad())
     return false;
 
   unsigned hartIx = sysMemOps_.at(instrB.memOps_.at(0)).hartIx_;
@@ -4734,7 +4947,7 @@ Mcm<URV>::ppoRule7(const McmInstr& instrA, const McmInstr& instrB) const
   for (size_t ix = sysMemOps_.size(); ix != 0; ix--)
     {
       const auto& op = sysMemOps_.at(ix-1);
-      if (op.isCanceled() or op.time_ > atime or op.isRead_ or op.hartIx_ == hartIx)
+      if (op.isCanceled() or op.time_ > atime or op.isRead_)
 	continue;
 
       if (op.time_ < btime)
@@ -4746,9 +4959,15 @@ Mcm<URV>::ppoRule7(const McmInstr& instrA, const McmInstr& instrB) const
         {
           const auto bop = sysMemOps_.at(bopIx);
           auto bopTime = bop.maxForwardTime();
-          if (bopTime > atime or op.time_ < btime or op.time_ > atime)
-            continue;
-          if (lineNum(op.pa_) == lineNum(bop.pa_))
+
+          if (op.hartIx_ != hartIx)
+            {
+              if (bopTime > atime or op.time_ < btime or op.time_ > atime)
+                continue;
+              if (lineNum(op.pa_) == lineNum(bop.pa_))
+                return false;
+            }
+          else if (op.tag_ > instrB.tag_ and op.time_ < atime)
             return false;
         }
     }
@@ -5244,16 +5463,16 @@ Mcm<URV>::ppoRule12(Hart<URV>& hart, const McmInstr& instrB) const
   for (auto ix : instrB.memOps_)
     {
       const auto& op = sysMemOps_.at(ix);
+      if (not op.isRead_)
+        continue;
       for (unsigned i = 0; i < op.size_; ++i)
 	{
-	  if (not op.isRead_)
-	    continue;
 	  uint64_t addr = op.pa_ + i;
 	  auto iter = byteMap.find(addr);
 	  if (iter != byteMap.end())
-	    iter->second.time_ = std::min(iter->second.time_, op.forwardTime(addr));
+	    iter->second.time_ = std::min(iter->second.time_, op.time_);
 	  else
-	    byteMap[addr] = ByteInfo{0, op.forwardTime(addr)};
+	    byteMap[addr] = ByteInfo{0, op.time_};
 	}
     }
 

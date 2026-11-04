@@ -148,23 +148,31 @@ namespace WdRiscv
       fastRegion_.reset();
     }
 
-    /// Return the physical memory protection object (pmp) associated
-    /// with the word-aligned word designated by the given
-    /// address. Return a no-access object if the given address is out
-    /// of memory range.
-    Pmp getPmp(PrivilegeMode pm, uint64_t addr) const
+    /// Return the physical memory protection object (pmp) that decides an
+    /// access of size bytes at the given address: that of the
+    /// lowest-numbered entry matching any byte of the access. Return a
+    /// no-access object if that entry does not match all the bytes.
+    Pmp getPmp(PrivilegeMode pm, uint64_t addr, unsigned size) const
     {
       bool machine = pm == PrivilegeMode::Machine;
 
       if (fastRegion_ and fastRegion_->contains(addr))
-        return machine ?  fastRegion_->region_.mpmp_ : fastRegion_->region_.spmp_;
+        {
+          if (fastRegion_->contains(addr + size -1))
+            return machine ?  fastRegion_->region_.mpmp_ : fastRegion_->region_.spmp_;
+          return Pmp{}; // No access: region does not contain all bytes.
+        }
 
+      // The lowest-numbered entry matching any byte decides. It must match all bytes.
+      uint64_t last = addr + size - 1;
       for (unsigned ix = 0; ix < regions_.size(); ++ix)
         {
           const auto& region = regions_.at(ix);
-          if (region.contains(addr))
+          if (region.overlaps(addr, last))
             {
               updateCachedRegion(region, ix);
+              if (not region.contains(addr) or not region.contains(last))
+                return Pmp{}; // No access: region does not contain all bytes.
               return machine ? region.mpmp_ : region.spmp_;
             }
         }
@@ -176,6 +184,10 @@ namespace WdRiscv
       return machine ? defMpmp_ : defSpmp_;
     }
 
+    /// Backward compatibility.
+    Pmp getPmp(PrivilegeMode pm, uint64_t addr) const
+    { return getPmp(pm, addr, 8); }
+
     struct PmpTrace
     {
       uint32_t ix_;
@@ -186,9 +198,9 @@ namespace WdRiscv
 
     /// Similar to getPmp but it also updates the access count associated with
     /// each PMP entry.
-    Pmp accessPmp(PrivilegeMode pm, uint64_t addr) const
+    Pmp accessPmp(PrivilegeMode pm, uint64_t addr, unsigned size) const
     {
-      auto res = getPmp(pm, addr);
+      auto res = getPmp(pm, addr, size);
 
       if (trace_)
         pmpTrace_.push_back({res.pmpIndex(), addr, res.val(), reason_});
@@ -561,6 +573,10 @@ namespace WdRiscv
 
       bool contains(uint64_t addr) const
       { return addr >= addr0_ and addr <= addr1_; }
+
+      /// Return true if this region contains any byte in the range [addr, last].
+      bool overlaps(uint64_t addr, uint64_t last) const
+      { return addr0_ <= addr1_ and addr <= addr1_ and last >= addr0_; }
     };
 
     struct FastRegion

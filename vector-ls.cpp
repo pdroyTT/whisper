@@ -194,14 +194,21 @@ Hart<URV>::vectorLoad(const DecodedInst* di, ElementWidth eew, bool faultFirst)
         {
 	  uint64_t data = 0;
           if (not readForLoad<ELEM_TYPE>(di, addr, pa1, pa2, data, ix))
-	    assert(0 && "Error: Assertion failed");
+            {
+              // readForLoad returns false when a load-data trigger trips on this element.
+              assert(breakpOrEnterDebugTripped());
+              ldStInfo.removeLastElem();
+              markVsDirty();
+              csRegs_.write(CsrNumber::VSTART, PrivilegeMode::Machine, ix);
+              return false;
+            }
 	  elem = data;
           ldStInfo.setLastElem(pa1, pa2, elem);
 
 #ifndef FAST_SLOPPY
           if (hasTrig)
             {
-              ldStDataTriggerHit(elem, timing, isLd);
+              ldStDataTriggerHit(elem, sizeof(elem), timing, isLd);
               if (breakpOrEnterDebugTripped())
                 {
                   ldStInfo.removeLastElem();
@@ -383,7 +390,7 @@ Hart<URV>::vectorStore(const DecodedInst* di, ElementWidth eew)
         {
           uint64_t pmva = applyPointerMask(addr, isLd);
           ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
-          ldStDataTriggerHit(elem, timing, isLd);
+          ldStDataTriggerHit(elem, sizeof(elem), timing, isLd);
         }
 
       if (cause == ExceptionCause::NONE and not breakpOrEnterDebugTripped())
@@ -634,14 +641,21 @@ Hart<URV>::vectorLoadWholeReg(const DecodedInst* di, ElementWidth eew)
       if (cause == ExceptionCause::NONE)
 	{
 	  uint64_t data = 0;
-	  if (not readForLoad<ELEM_TYPE>(di, addr, pa1, pa2, data, ix))
-	    assert(0 && "Error: Assertion failed");
+          if (not readForLoad<ELEM_TYPE>(di, addr, pa1, pa2, data, ix))
+            {
+              // readForLoad returns false when a load-data trigger trips on this element.
+              assert(breakpOrEnterDebugTripped());
+              ldStInfo.removeLastElem();
+              markVsDirty();
+              csRegs_.write(CsrNumber::VSTART, PrivilegeMode::Machine, ix);
+              return false;
+            }
 	  ELEM_TYPE elem = data;
 
 #ifndef FAST_SLOPPY
           if (hasTrig)
             {
-              ldStDataTriggerHit(elem, timing, isLd);
+              ldStDataTriggerHit(elem, sizeof(elem), timing, isLd);
               if (breakpOrEnterDebugTripped())
                 {
                   markVsDirty();
@@ -797,7 +811,7 @@ Hart<URV>::vectorStoreWholeReg(const DecodedInst* di)
         {
           uint64_t pmva = applyPointerMask(addr, isLd);
           ldStAddrTriggerHit(pmva, elemBytes, timing, isLd);
-          ldStDataTriggerHit(val, timing, isLd);
+          ldStDataTriggerHit(val, sizeof(val), timing, isLd);
         }
 
       if (cause == ExceptionCause::NONE and not breakpOrEnterDebugTripped())
@@ -1014,8 +1028,15 @@ Hart<URV>::vectorLoadStrided(const DecodedInst* di, ElementWidth eew)
       if (cause == ExceptionCause::NONE)
         {
 	  uint64_t data = 0;
-	  if (not readForLoad<ELEM_TYPE>(di, addr, pa1, pa2, data, ix))
-	    assert(0 && "Error: Assertion failed");
+          if (not readForLoad<ELEM_TYPE>(di, addr, pa1, pa2, data, ix))
+            {
+              // readForLoad returns false when a load-data trigger trips on this element.
+              assert(breakpOrEnterDebugTripped());
+              ldStInfo.removeLastElem();
+              markVsDirty();
+              csRegs_.write(CsrNumber::VSTART, PrivilegeMode::Machine, ix);
+              return false;
+            }
 	  elem = data;
           ldStInfo.setLastElem(pa1, pa2, elem);
         }
@@ -1168,7 +1189,7 @@ Hart<URV>::vectorStoreStrided(const DecodedInst* di, ElementWidth eew)
         {
           uint64_t pmva = applyPointerMask(addr, isLd);
           ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
-          ldStDataTriggerHit(val, timing, isLd);
+          ldStDataTriggerHit(val, sizeof(val), timing, isLd);
         }
 
       if (cause == ExceptionCause::NONE and not breakpOrEnterDebugTripped())
@@ -1363,8 +1384,15 @@ Hart<URV>::vectorLoadIndexed(const DecodedInst* di, ElementWidth offsetEew)
       if (cause == ExceptionCause::NONE)
 	{
 	  uint64_t data = 0;
-	  if (not readForLoad<ELEM_TYPE>(di, vaddr, pa1, pa2, data, ix))
-	    assert(0 && "Error: Assertion failed");
+          if (not readForLoad<ELEM_TYPE>(di, vaddr, pa1, pa2, data, ix))
+            {
+              // readForLoad returns false when a load-data trigger trips on this element.
+              assert(breakpOrEnterDebugTripped());
+              ldStInfo.removeLastElem();
+              markVsDirty();
+              csRegs_.write(CsrNumber::VSTART, PrivilegeMode::Machine, ix);
+              return false;
+            }
 	  elem = data;
           ldStInfo.setLastElem(pa1, pa2, elem);
 	  vecRegs_.write(vd, ix, groupX8, elem);
@@ -1639,7 +1667,7 @@ Hart<URV>::vectorStoreIndexed(const DecodedInst* di, ElementWidth offsetEew)
             {
               uint64_t pmva = applyPointerMask(vaddr, isLd);
               ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
-              ldStDataTriggerHit(x, timing, isLd);
+              ldStDataTriggerHit(x, sizeof(x), timing, isLd);
             }
 
 	  if (cause == ExceptionCause::NONE and not breakpOrEnterDebugTripped())
@@ -1656,7 +1684,7 @@ Hart<URV>::vectorStoreIndexed(const DecodedInst* di, ElementWidth offsetEew)
             {
               uint64_t pmva = applyPointerMask(vaddr, isLd);
               ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
-              ldStDataTriggerHit(x, timing, isLd);
+              ldStDataTriggerHit(x, sizeof(x), timing, isLd);
             }
 
 	  if (cause == ExceptionCause::NONE and not breakpOrEnterDebugTripped())
@@ -1673,7 +1701,7 @@ Hart<URV>::vectorStoreIndexed(const DecodedInst* di, ElementWidth offsetEew)
             {
               uint64_t pmva = applyPointerMask(vaddr, isLd);
               ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
-              ldStDataTriggerHit(x, timing, isLd);
+              ldStDataTriggerHit(x, sizeof(x), timing, isLd);
             }
 
 	  if (cause == ExceptionCause::NONE and not breakpOrEnterDebugTripped())
@@ -1690,7 +1718,7 @@ Hart<URV>::vectorStoreIndexed(const DecodedInst* di, ElementWidth offsetEew)
             {
               uint64_t pmva = applyPointerMask(vaddr, isLd);
               ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
-              ldStDataTriggerHit(x, timing, isLd);
+              ldStDataTriggerHit(x, sizeof(x), timing, isLd);
             }
 
 	  if (cause == ExceptionCause::NONE and not breakpOrEnterDebugTripped())
@@ -1987,7 +2015,9 @@ Hart<URV>::vectorLoadSeg(const DecodedInst* di, ElementWidth eew,
 
 #ifndef FAST_SLOPPY
 	  uint64_t gpa2 = faddr;
-          cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false, false, ix);
+          bool moreFields = field + 1 < fieldCount;
+          cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false, false, ix,
+                                         moreFields);
 
 	  if (hasTrig)
             {
@@ -2008,8 +2038,18 @@ Hart<URV>::vectorLoadSeg(const DecodedInst* di, ElementWidth eew,
 	  if (cause == ExceptionCause::NONE)
             {
 	      uint64_t data = 0;
-	      if (not readForLoad<ELEM_TYPE>(di, faddr, pa1, pa2, data, ix, field))
-		assert(0 && "Error: Assertion failed");
+              if (not readForLoad<ELEM_TYPE>(di, faddr, pa1, pa2, data, ix, field))
+                {
+                  // readForLoad returns false when a load-data trigger trips on this element.
+                  assert(breakpOrEnterDebugTripped());
+                  ldStInfo.removeLastElem();
+                  if (not vecRegs_.partialSegLoad_)
+                    while (not ldStInfo.elems_.empty() and ldStInfo.elems_.back().ix_ == ix)
+                      ldStInfo.removeLastElem();
+                  markVsDirty();
+                  csRegs_.write(CsrNumber::VSTART, PrivilegeMode::Machine, ix);
+                  return false;
+                }
 	      elem = data;
               ldStInfo.setLastElem(pa1, pa2, elem);
             }
@@ -2230,7 +2270,7 @@ Hart<URV>::vectorStoreSeg(const DecodedInst* di, ElementWidth eew,
             {
               uint64_t pmva = applyPointerMask(faddr, isLd);
               ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
-              ldStDataTriggerHit(val, timing, isLd);
+              ldStDataTriggerHit(val, sizeof(val), timing, isLd);
             }
 
           if (cause == ExceptionCause::NONE and not breakpOrEnterDebugTripped())
@@ -2607,7 +2647,9 @@ Hart<URV>::vectorLoadSegIndexed(const DecodedInst* di, ElementWidth offsetEew,
 
 #ifndef FAST_SLOPPY
           uint64_t gpa2 = faddr;
-          cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false, false, ix);
+          bool moreFields = field + 1 < fieldCount;
+          cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false, false, ix,
+                                         moreFields);
 
           if (hasTrig)
             {
@@ -2629,7 +2671,17 @@ Hart<URV>::vectorLoadSegIndexed(const DecodedInst* di, ElementWidth offsetEew,
             {
               uint64_t data = 0;
               if (not readForLoad<ELEM_TYPE>(di, faddr, pa1, pa2, data, ix, field))
-                assert(0 && "Error: Assertion failed");
+                {
+                  // readForLoad returns false when a load-data trigger trips on this element.
+                  assert(breakpOrEnterDebugTripped());
+                  ldStInfo.removeLastElem();
+                  if (not vecRegs_.partialSegLoad_)
+                    while (not ldStInfo.elems_.empty() and ldStInfo.elems_.back().ix_ == ix)
+                      ldStInfo.removeLastElem();
+                  markVsDirty();
+                  csRegs_.write(CsrNumber::VSTART, PrivilegeMode::Machine, ix);
+                  return false;
+                }
               elem = data;
               ldStInfo.setLastElem(pa1, pa2, elem);
 
@@ -2817,7 +2869,7 @@ Hart<URV>::vectorStoreSegIndexed(const DecodedInst* di, ElementWidth offsetEew,
             {
               uint64_t pmva = applyPointerMask(faddr, isLd);
               ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
-              ldStDataTriggerHit(val, timing, isLd);
+              ldStDataTriggerHit(val, sizeof(val), timing, isLd);
             }
 
           if (cause == ExceptionCause::NONE and not breakpOrEnterDebugTripped())

@@ -1313,7 +1313,7 @@ Hart<URV>::execVghsh_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1, vs2}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1383,7 +1383,7 @@ Hart<URV>::execVgmul_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1451,7 +1451,7 @@ Hart<URV>::execVaesdf_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1510,7 +1510,7 @@ Hart<URV>::execVaesdf_vs(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1569,7 +1569,7 @@ Hart<URV>::execVaesef_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1628,7 +1628,7 @@ Hart<URV>::execVaesef_vs(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1687,7 +1687,7 @@ Hart<URV>::execVaesem_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1747,7 +1747,7 @@ Hart<URV>::execVaesem_vs(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1807,7 +1807,7 @@ Hart<URV>::execVaesdm_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1867,7 +1867,7 @@ Hart<URV>::execVaesdm_vs(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1930,7 +1930,7 @@ Hart<URV>::execVaeskf1_vi(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -1993,7 +1993,7 @@ Hart<URV>::execVaeskf2_vi(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -2059,7 +2059,7 @@ Hart<URV>::execVaesz_vs(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -2105,12 +2105,13 @@ Hart<URV>::execVsha2ms_vv(const DecodedInst* di)
   EW sew = vecRegs_.elemWidth();
   unsigned vd = di->op0(),  vs1 = di->op1(),  vs2 = di->op2();
 
+  // SEW=32 (SHA-256) is Zvknha or Zvknhb; SEW=64 (SHA-512) is Zvknhb only.
+  bool sha256 = sew == EW::Word and (isRvzvknha() or isRvzvknhb());
+  bool sha512 = sew == EW::Word2 and isRvzvknhb();
   if (groupx8*vecRegs_.bitsPerRegister()/8 < egw or
-      (not isRvzvknha() and not isRvzvknhb()) or
+      not (sha256 or sha512) or
       (vs1 + group > vd and vd + group > vs1) or
-      (vs2 + group > vd and vd + group > vs2) or
-      (isRvzvknha() and sew != EW::Word) or
-      (isRvzvknhb() and sew != EW::Word and sew != EW::Word2))
+      (vs2 + group > vd and vd + group > vs2))
     {
       illegalInst(di);
       return;
@@ -2119,7 +2120,7 @@ Hart<URV>::execVsha2ms_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1, vs2}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -2186,12 +2187,13 @@ Hart<URV>::execVsha2ch_vv(const DecodedInst* di)
   EW sew = vecRegs_.elemWidth();
   unsigned vd = di->op0(),  vs1 = di->op1(),  vs2 = di->op2();
 
+  // SEW=32 (SHA-256) is Zvknha or Zvknhb; SEW=64 (SHA-512) is Zvknhb only.
+  bool sha256 = sew == EW::Word and (isRvzvknha() or isRvzvknhb());
+  bool sha512 = sew == EW::Word2 and isRvzvknhb();
   if (groupx8*vecRegs_.bitsPerRegister()/8 < egw or
-      (not isRvzvknha() and not isRvzvknhb()) or
+      not (sha256 or sha512) or
       (vs1 + group > vd and vd + group > vs1) or
-      (vs2 + group > vd and vd + group > vs2) or
-      (isRvzvknha() and sew != EW::Word) or
-      (isRvzvknhb() and sew != EW::Word and sew != EW::Word2))
+      (vs2 + group > vd and vd + group > vs2))
     {
       illegalInst(di);
       return;
@@ -2200,7 +2202,7 @@ Hart<URV>::execVsha2ch_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1, vs2}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -2271,12 +2273,13 @@ Hart<URV>::execVsha2cl_vv(const DecodedInst* di)
   EW sew = vecRegs_.elemWidth();
   unsigned vd = di->op0(),  vs1 = di->op1(),  vs2 = di->op2();
 
+  // SEW=32 (SHA-256) is Zvknha or Zvknhb; SEW=64 (SHA-512) is Zvknhb only.
+  bool sha256 = sew == EW::Word and (isRvzvknha() or isRvzvknhb());
+  bool sha512 = sew == EW::Word2 and isRvzvknhb();
   if (groupx8*vecRegs_.bitsPerRegister()/8 < egw or
-      (not isRvzvknha() and not isRvzvknhb()) or
+      not (sha256 or sha512) or
       (vs1 + group > vd and vd + group > vs1) or
-      (vs2 + group > vd and vd + group > vs2) or
-      (isRvzvknha() and sew != EW::Word) or
-      (isRvzvknhb() and sew != EW::Word and sew != EW::Word2))
+      (vs2 + group > vd and vd + group > vs2))
     {
       illegalInst(di);
       return;
@@ -2285,7 +2288,7 @@ Hart<URV>::execVsha2cl_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1, vs2}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -2380,7 +2383,7 @@ Hart<URV>::execVsm4k_vi(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -2454,7 +2457,7 @@ Hart<URV>::execVsm4r_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -2531,7 +2534,7 @@ Hart<URV>::execVsm4r_vs(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -2626,7 +2629,7 @@ Hart<URV>::execVsm3me_vv(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
@@ -2724,7 +2727,7 @@ Hart<URV>::execVsm3c_vi(const DecodedInst* di)
   if (not checkVecOpsVsEmul(di, groupx8, {vd, vs1}))
     return;
 
-  if (not vecRegs_.validateForEgs(egs, elems, start))
+  if (not VecRegs::validateForEgs(egs, elems, start))
     {
       egsConstraint_ = true;
       illegalInst(di);
