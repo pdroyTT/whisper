@@ -398,14 +398,54 @@ Set these through CCI before you create the cluster, as in Part 2, step 2. Leave
 | `fast_mem_lo`, `fast_mem_hi` | uint64 | `[0, 0x100000)` | Local memory. The start is included and the end is excluded. `hi` must be greater than `lo`. |
 | `mmio_lo`, `mmio_hi` | uint64 | `[0x80000000, 0x90000000)` | Device window, sent to the `mmio` socket. When `lo` is greater than or equal to `hi`, there is no device window and those accesses go to `data`. |
 | `isa` | string | `rv64imafdc` | Whisper ISA string. Add `_zicsr` when the program uses control registers or `wfi`. |
-| `quantum_insts` | unsigned | 100 | Instructions one hart runs before it looks at the clock and the interrupt pins. |
+| `quantum_insts` | unsigned | 100 | Instructions one hart runs before it looks at the clock and the interrupt pins. The hart also looks early if the delays charged in that group reach `quantum_ns`. |
 | `quantum_ns` | uint64 | 1000 | Global TLM quantum in nanoseconds. The wrapper writes this only when the quantum is still zero, so a value your platform already set is kept. |
+| `inst_latency_ns` | uint64 | 1 | Nanoseconds charged for one retired instruction. Must be at least 1. |
+| `latency_alu_ns` | uint64 | 0 | ALU and every instruction that is not in a class below. 0 uses `inst_latency_ns`. |
+| `latency_load_ns` | uint64 | 0 | Loads, including floating-point and vector loads. 0 uses `inst_latency_ns`. |
+| `latency_store_ns` | uint64 | 0 | Stores, including floating-point and vector stores. 0 uses `inst_latency_ns`. |
+| `latency_mul_ns` | uint64 | 0 | Integer multiply. 0 uses `inst_latency_ns`. |
+| `latency_div_ns` | uint64 | 0 | Integer divide and remainder. 0 uses `inst_latency_ns`. |
+| `latency_fp_ns` | uint64 | 0 | Other floating-point arithmetic. 0 uses `inst_latency_ns`. |
+| `latency_branch_ns` | uint64 | 0 | Branches, `jal`, and `jalr`. 0 uses `inst_latency_ns`. |
+| `latency_csr_ns` | uint64 | 0 | CSR reads and writes. 0 uses `inst_latency_ns`. |
+| `latency_atomic_ns` | uint64 | 0 | `amo`, `lr`, and `sc`. 0 uses `inst_latency_ns`. |
 | `fetch_on_ifetch` | bool | true | Send instruction fetches outside fast memory to `ifetch`. Data still uses `data` or `mmio`. |
 | `aclint_base` | uint64 | 0 | Base address of Whisper's built-in timer. 0 leaves the timer pin to your platform. The window must sit outside fast memory. |
 | `aclint_size` | uint64 | `0x10000` | Size of that timer window. |
 | `aclint_mtime_hz` | double | 10 MHz | How fast `mtime` advances relative to SystemC time. |
 
-`quantum_ns` is how far a hart may run ahead of the rest of the SystemC model. Each retired instruction counts as 1 ns, plus any delay your target adds. The default, 1000 ns checked every 100 instructions, is the balance used for firmware bring-up. A smaller quantum switches between the CPU and your devices more often. A larger one runs the CPU further before a pin interrupt is noticed.
+`quantum_ns` is how far a hart may run ahead of the rest of the SystemC model. Each retired instruction costs `inst_latency_ns`, or the class value when that value is not 0, plus any delay your target adds. The default is 1 ns per instruction. The default quantum, 1000 ns, is the balance used for firmware bring-up. A smaller quantum switches between the CPU and your devices more often. A larger one runs the CPU further before a pin interrupt is noticed.
+
+## Instruction delay
+
+Whisper runs each instruction, and the wrapper adds time afterwards. The time is not a pipeline. Two instructions that each take 3 ns take 6 ns here. A real core might overlap them. Cache hits, a missed branch, and two instructions waiting on the same hardware are not modeled. The settings are a knob for firmware and for rough timing.
+
+Set `inst_latency_ns` for every instruction. Set a `latency_*_ns` value to override one class. Leave a class at 0 to keep the default. `inst_latency_ns` must be at least 1, so a hart always moves time forward and still lets the rest of the model run.
+
+| Class | Which instructions |
+|---|---|
+| ALU | Add, shift, logic, fence, `ecall`, `wfi`, and anything not listed below. |
+| Load | Integer, floating-point, and vector loads. |
+| Store | Integer, floating-point, and vector stores. |
+| Multiply | Integer multiply. |
+| Divide | Integer divide and remainder. |
+| Floating point | Other floating-point arithmetic, including floating-point multiply and divide. |
+| Branch | Conditional branches, `jal`, and `jalr`. |
+| CSR | Reads and writes of control registers. |
+| Atomic | `amo`, `lr`, and `sc`. |
+
+A load or store still keeps the delay the target adds in `b_transport`. Put the core's cost in the class setting and the memory's cost in the memory model. Using both for the same thing counts that access twice.
+
+The hart runs a group of up to `quantum_insts` instructions, then pauses if the time it has added has reached `quantum_ns`. One instruction can run past the quantum by its own delay. A pin interrupt is noticed at that pause. A hart in `wfi` still wakes when the pin changes.
+
+`test/latency_stats.sh` runs one fast-memory loop for one simulated millisecond at several of these settings and prints, for each setting, the charged time, the instructions retired, and a count per class. From `systemc/`:
+
+```bash
+make latency-test SYS_HOME=$SYS_HOME CCI_HOME=$CCI_HOME BOOST_ROOT=$BOOST_ROOT
+```
+
+`make test` runs that script after `cluster_tb` and `prod_tb`.
 
 ## Add your own test
 

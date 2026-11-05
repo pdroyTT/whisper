@@ -133,6 +133,32 @@ whisper_hart::step()
   return true;
 }
 
+inst_class
+whisper_hart::last_inst_class() const
+{
+  if (not di_)
+    return inst_class::alu;
+  // Order matters: lr/sc are both atomic and load/store, and a
+  // floating-point load is both a load and an FP instruction.
+  if (di_->isAtomic())
+    return inst_class::atomic;
+  if (di_->isLoad() or di_->isVectorLoad())
+    return inst_class::load;
+  if (di_->isStore() or di_->isVectorStore())
+    return inst_class::store;
+  if (di_->isDivide())
+    return inst_class::div;
+  if (di_->isMultiply())
+    return inst_class::mul;
+  if (di_->isFp() or di_->isVectorFp())
+    return inst_class::fp;
+  if (di_->isBranch() or di_->isBranchToRegister())
+    return inst_class::branch;
+  if (di_->isCsr())
+    return inst_class::csr;
+  return inst_class::alu;
+}
+
 unsigned
 whisper_hart::step(unsigned n)
 {

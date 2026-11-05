@@ -13,6 +13,9 @@
 #include <tlm_utils/simple_initiator_socket.h>
 #include <tlm_utils/tlm_quantumkeeper.h>
 
+#include "whisper_hart.hpp"
+
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -24,8 +27,6 @@ class System;
 }
 
 namespace whisper_sc {
-
-class whisper_hart;
 
 class whisper_cluster : public sc_core::sc_module
 {
@@ -49,6 +50,28 @@ public:
   param<unsigned> quantum_insts{"quantum_insts", 100u, "Instructions retired per hart before a quantum check"};
   param<uint64_t> quantum_ns{"quantum_ns", uint64_t{1000},
                              "Global TLM quantum in ns, applied only if still unset"};
+  // A class preset of 0 uses inst_latency_ns. The default is 1 ns for
+  // every instruction, which is the historical flat delay.
+  param<uint64_t> inst_latency_ns{"inst_latency_ns", uint64_t{1},
+                                  "Default ns charged for one retired instruction"};
+  param<uint64_t> latency_alu_ns{"latency_alu_ns", uint64_t{0},
+                                 "ns for ALU and other unclassed instructions, or 0 for the default"};
+  param<uint64_t> latency_load_ns{"latency_load_ns", uint64_t{0},
+                                  "ns for loads, or 0 for the default"};
+  param<uint64_t> latency_store_ns{"latency_store_ns", uint64_t{0},
+                                   "ns for stores, or 0 for the default"};
+  param<uint64_t> latency_mul_ns{"latency_mul_ns", uint64_t{0},
+                                 "ns for integer multiply, or 0 for the default"};
+  param<uint64_t> latency_div_ns{"latency_div_ns", uint64_t{0},
+                                 "ns for integer divide and remainder, or 0 for the default"};
+  param<uint64_t> latency_fp_ns{"latency_fp_ns", uint64_t{0},
+                                "ns for floating-point arithmetic, or 0 for the default"};
+  param<uint64_t> latency_branch_ns{"latency_branch_ns", uint64_t{0},
+                                    "ns for branches and jumps, or 0 for the default"};
+  param<uint64_t> latency_csr_ns{"latency_csr_ns", uint64_t{0},
+                                 "ns for CSR instructions, or 0 for the default"};
+  param<uint64_t> latency_atomic_ns{"latency_atomic_ns", uint64_t{0},
+                                    "ns for amo, lr, and sc, or 0 for the default"};
   param<bool> fetch_on_ifetch{"fetch_on_ifetch", true,
                               "Route instruction fetches outside fast memory to the ifetch socket"};
   // aclint_base == 0 leaves MTIP to the irq_timer pin. Otherwise Whisper's
@@ -84,6 +107,9 @@ public:
   bool is_wfi(unsigned hart) const;
   uint64_t interrupt_count(unsigned hart) const;
   uint64_t retired_count(unsigned hart) const;
+  // Instructions retired in one timing class, and the sum of the delays charged for them.
+  uint64_t class_retired(unsigned hart, inst_class cls) const;
+  uint64_t charged_ns(unsigned hart) const;
   uint64_t mtime(unsigned hart) const;
   uint64_t mtimecmp(unsigned hart) const;
 
@@ -110,6 +136,7 @@ private:
   sc_core::sc_time ticks_to_time(uint64_t ticks) const;
   void sync_mtime(unsigned i);
   void load_params();
+  uint64_t latency_of(inst_class cls) const;
 
   // Copy of the CCI parameters taken once in the constructor. The
   // parameters are immutable, so this does not drift from the broker.
@@ -127,6 +154,16 @@ private:
     std::string isa = "rv64imafdc";
     unsigned quantum_insts = 100;
     uint64_t quantum_ns = 1000;
+    uint64_t inst_latency_ns = 1;
+    uint64_t latency_alu_ns = 0;
+    uint64_t latency_load_ns = 0;
+    uint64_t latency_store_ns = 0;
+    uint64_t latency_mul_ns = 0;
+    uint64_t latency_div_ns = 0;
+    uint64_t latency_fp_ns = 0;
+    uint64_t latency_branch_ns = 0;
+    uint64_t latency_csr_ns = 0;
+    uint64_t latency_atomic_ns = 0;
     bool fetch_on_ifetch = true;
     uint64_t aclint_base = 0;
     uint64_t aclint_size = 0x10000;
@@ -143,6 +180,8 @@ private:
   std::vector<uint8_t> aclint_buf_;
   std::vector<bool> nmi_prev_;
   std::vector<bool> reset_req_;
+  std::vector<std::array<uint64_t, static_cast<unsigned>(inst_class::count)>> class_retired_;
+  std::vector<uint64_t> charged_ns_;
   unsigned current_hart_ = 0;
   bool in_step_ = false;
 };

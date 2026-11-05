@@ -15,6 +15,22 @@ class DecodedInst;
 
 namespace whisper_sc {
 
+// Timing class of one retired instruction. The cluster charges a
+// configurable delay for the class; see whisper_cluster.
+enum class inst_class : unsigned
+{
+  alu = 0,
+  load,
+  store,
+  mul,
+  div,
+  fp,
+  branch,
+  csr,
+  atomic,
+  count
+};
+
 struct hart_config
 {
   unsigned hart_index = 0;
@@ -58,6 +74,9 @@ public:
   bool step();
   // Retire up to n instructions, stopping if the hart parks on WFI.
   unsigned step(unsigned n);
+
+  // Class of the instruction retired by the latest successful step().
+  inst_class last_inst_class() const;
 
   bool is_wfi() const { return wfi_active_; }
   void clear_wfi() { wfi_active_ = false; }

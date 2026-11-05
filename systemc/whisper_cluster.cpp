@@ -48,6 +48,16 @@ whisper_cluster::load_params()
   cfg_.isa = isa.get_value();
   cfg_.quantum_insts = quantum_insts.get_value();
   cfg_.quantum_ns = quantum_ns.get_value();
+  cfg_.inst_latency_ns = inst_latency_ns.get_value();
+  cfg_.latency_alu_ns = latency_alu_ns.get_value();
+  cfg_.latency_load_ns = latency_load_ns.get_value();
+  cfg_.latency_store_ns = latency_store_ns.get_value();
+  cfg_.latency_mul_ns = latency_mul_ns.get_value();
+  cfg_.latency_div_ns = latency_div_ns.get_value();
+  cfg_.latency_fp_ns = latency_fp_ns.get_value();
+  cfg_.latency_branch_ns = latency_branch_ns.get_value();
+  cfg_.latency_csr_ns = latency_csr_ns.get_value();
+  cfg_.latency_atomic_ns = latency_atomic_ns.get_value();
   cfg_.fetch_on_ifetch = fetch_on_ifetch.get_value();
   cfg_.aclint_base = aclint_base.get_value();
   cfg_.aclint_size = aclint_size.get_value();
@@ -60,6 +70,8 @@ whisper_cluster::whisper_cluster(sc_core::sc_module_name name)
   load_params();
   if (cfg_.num_harts < 1 or cfg_.num_harts > 4)
     throw std::runtime_error("whisper_cluster: num_harts must be 1..4");
+  if (cfg_.inst_latency_ns < 1)
+    throw std::runtime_error("whisper_cluster: inst_latency_ns must be at least 1");
   if (cfg_.fast_mem_hi <= cfg_.fast_mem_lo)
     throw std::runtime_error("whisper_cluster: empty fast-memory window");
   if (cfg_.aclint_base != 0 and
@@ -75,6 +87,8 @@ whisper_cluster::whisper_cluster(sc_core::sc_module_name name)
   qk_.resize(nh);
   nmi_prev_.assign(nh, false);
   reset_req_.assign(nh, false);
+  class_retired_.assign(nh, {});
+  charged_ns_.assign(nh, 0);
   mem_buf_.assign(static_cast<size_t>(cfg_.fast_mem_hi - cfg_.fast_mem_lo), 0);
   if (cfg_.aclint_base != 0)
     aclint_buf_.assign(static_cast<size_t>(cfg_.aclint_size), 0);
@@ -205,6 +219,37 @@ whisper_cluster::retired_count(unsigned hart) const
 }
 
 uint64_t
+whisper_cluster::class_retired(unsigned hart, inst_class cls) const
+{
+  return class_retired_.at(hart).at(static_cast<unsigned>(cls));
+}
+
+uint64_t
+whisper_cluster::charged_ns(unsigned hart) const
+{
+  return charged_ns_.at(hart);
+}
+
+uint64_t
+whisper_cluster::latency_of(inst_class cls) const
+{
+  uint64_t ns = 0;
+  switch (cls) {
+  case inst_class::alu:    ns = cfg_.latency_alu_ns; break;
+  case inst_class::load:   ns = cfg_.latency_load_ns; break;
+  case inst_class::store:  ns = cfg_.latency_store_ns; break;
+  case inst_class::mul:    ns = cfg_.latency_mul_ns; break;
+  case inst_class::div:    ns = cfg_.latency_div_ns; break;
+  case inst_class::fp:     ns = cfg_.latency_fp_ns; break;
+  case inst_class::branch: ns = cfg_.latency_branch_ns; break;
+  case inst_class::csr:    ns = cfg_.latency_csr_ns; break;
+  case inst_class::atomic: ns = cfg_.latency_atomic_ns; break;
+  case inst_class::count:  break;
+  }
+  return ns == 0 ? cfg_.inst_latency_ns : ns;
+}
+
+uint64_t
 whisper_cluster::mtime(unsigned hart) const
 {
   return harts_.at(hart)->mtime();
@@ -275,13 +320,36 @@ whisper_cluster::hart_thread(unsigned i)
     current_hart_ = i;
     if (hart.has_aclint())
       sync_mtime(i);
-    in_step_ = true;
-    const unsigned retired = hart.step(cfg_.quantum_insts);
-    in_step_ = false;
-    const unsigned tick = retired ? retired : 1;
-    qk.inc(sc_core::sc_time(tick, sc_core::SC_NS));
-    if (qk.need_sync())
-      qk.sync();
+
+    // Charge each instruction as it retires. Sync between instructions,
+    // never inside the memory callback: Whisper holds its atomic lock
+    // across that callback.
+    unsigned retired = 0;
+    for (unsigned k = 0; k < cfg_.quantum_insts; ++k) {
+      if (hart.is_wfi())
+        break;
+      current_hart_ = i;
+      in_step_ = true;
+      const bool ok = hart.step();
+      in_step_ = false;
+      if (not ok)
+        break;
+      const inst_class cls = hart.last_inst_class();
+      const uint64_t ns = latency_of(cls);
+      class_retired_[i][static_cast<unsigned>(cls)] += 1;
+      charged_ns_[i] += ns;
+      qk.inc(sc_core::sc_time(static_cast<double>(ns), sc_core::SC_NS));
+      ++retired;
+      if (qk.need_sync()) {
+        qk.sync();
+        break;
+      }
+    }
+    if (retired == 0) {
+      qk.inc(sc_core::sc_time(1, sc_core::SC_NS));
+      if (qk.need_sync())
+        qk.sync();
+    }
   }
 }
 
@@ -450,7 +518,7 @@ whisper_cluster::tlm_access(tlm::tlm_command cmd, uint64_t addr, unsigned size, 
   auto& qk = qk_[current_hart_];
   sc_core::sc_time delay = qk.get_local_time();
   (*sock)->b_transport(trans, delay);
-  // Only record the delay here; the hart thread syncs after the batch.
+  // Only record the delay here; the hart thread syncs between instructions.
   // Whisper holds memory_.amoMutex_ (a pthread lock) across the load and
   // store callbacks of an AMO / LR / SC / poke. Yielding to the kernel
   // while that lock is held lets another hart's thread block on the mutex

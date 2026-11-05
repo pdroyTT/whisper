@@ -26,15 +26,19 @@ LIBS       := $(BUILD)/librvcore.a \
               $(ROOT)/third_party/softfloat/build/RISCV-GCC/softfloat.a \
               -lsystemc -lcci -lboost_program_options -lpthread -ldl -lz -lm -lrt -lutil
 
-OBJS := whisper_hart.o whisper_cluster.o test/cluster_tb.o test/prod_tb.o
+OBJS := whisper_hart.o whisper_cluster.o test/cluster_tb.o test/prod_tb.o test/latency_tb.o
 
-.PHONY: all test clean zephyr-test example
+.PHONY: all test clean zephyr-test example latency-test
 
 all: test/cluster_tb test/prod_tb
 
-test: test/cluster_tb test/prod_tb
+test: test/cluster_tb test/prod_tb test/latency_tb
 	./test/cluster_tb
 	./test/prod_tb
+	bash test/latency_stats.sh
+
+latency-test: test/latency_tb
+	bash test/latency_stats.sh
 
 ZEPHYR_ELF ?= zephyr/build/zephyr/zephyr.elf
 
@@ -47,6 +51,9 @@ test/cluster_tb: whisper_hart.o whisper_cluster.o test/cluster_tb.o
 
 test/prod_tb: whisper_hart.o whisper_cluster.o test/prod_tb.o
 	$(CXX) -o $@ whisper_hart.o whisper_cluster.o test/prod_tb.o $(LDFLAGS) $(LIBS)
+
+test/latency_tb: whisper_hart.o whisper_cluster.o test/latency_tb.o
+	$(CXX) -o $@ whisper_hart.o whisper_cluster.o test/latency_tb.o $(LDFLAGS) $(LIBS)
 
 test/zephyr_tb: whisper_hart.o whisper_cluster.o test/zephyr_tb.o
 	$(CXX) -o $@ whisper_hart.o whisper_cluster.o test/zephyr_tb.o $(LDFLAGS) $(LIBS)
@@ -69,6 +76,9 @@ test/cluster_tb.o: test/cluster_tb.cpp whisper_cluster.hpp
 test/prod_tb.o: test/prod_tb.cpp whisper_cluster.hpp
 	$(CXX) $(CXXFLAGS) -c -o $@ test/prod_tb.cpp
 
+test/latency_tb.o: test/latency_tb.cpp whisper_cluster.hpp
+	$(CXX) $(CXXFLAGS) -c -o $@ test/latency_tb.cpp
+
 test/zephyr_tb.o: test/zephyr_tb.cpp whisper_cluster.hpp
 	$(CXX) $(CXXFLAGS) -c -o $@ test/zephyr_tb.cpp
 
@@ -76,5 +86,5 @@ example/platform.o: example/platform.cpp whisper_cluster.hpp
 	$(CXX) $(CXXFLAGS) -c -o $@ example/platform.cpp
 
 clean:
-	rm -f $(OBJS) test/zephyr_tb.o test/cluster_tb test/prod_tb test/zephyr_tb \
+	rm -f $(OBJS) test/zephyr_tb.o test/cluster_tb test/prod_tb test/latency_tb test/zephyr_tb \
 	      example/platform.o example/platform
