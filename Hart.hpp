@@ -37,6 +37,7 @@
 #include "float-util.hpp"
 #include "FpRegs.hpp"
 #include "VecRegs.hpp"
+#include "ZvtState.hpp"
 #include "Memory.hpp"
 #include "InstProfile.hpp"
 #include "Syscall.hpp"
@@ -275,7 +276,7 @@ namespace WdRiscv
     /// Return false leaving parameters unmodified if csr is out of bounds.
     bool peekCsr(CsrNumber csr, URV& val, URV& reset, URV& writeMask,
 		 URV& pokeMask, URV& readMask) const
-    { return peekCsr(csr, val, reset, writeMask, pokeMask, readMask, virtMode_); }
+    { return peekCsr(csr, val, reset, writeMask, pokeMask, readMask, virtMode()); }
 
     bool peekCsr(CsrNumber csr, URV& val, URV& reset, URV& writeMask,
 		 URV& pokeMask, URV& readMask, bool virtMode) const;
@@ -294,7 +295,7 @@ namespace WdRiscv
     /// value returning true on success. Return false if csr is out of
     /// bound.
     bool pokeCsr(CsrNumber csr, URV val)
-    { return pokeCsr(csr, val, virtMode_); }
+    { return pokeCsr(csr, val, virtMode()); }
 
     bool pokeCsr(CsrNumber csr, URV val, bool virtMode);
 
@@ -673,10 +674,11 @@ namespace WdRiscv
           virtMem_.enableVsSs(vsSsEnabled_);
           invalidateDecodeCache();
         }
-      else if (isRvu())
+      else
         {
-          // M/U systems use menvcfg.SSE for effective U-mode xSSE.
-          uSsEnabled_ = csRegs_.menvcfgSse();
+          // Zicfiss: when S-mode is not implemented, xSSE is 0 in every mode, regardless
+          // of menvcfg.SSE.
+          uSsEnabled_ = false;
         }
     }
 
@@ -688,6 +690,8 @@ namespace WdRiscv
         return false;
       if (mode == PrivilegeMode::Machine)
         return false;  // Shadow stack NOT supported in M-mode (xSSE always 0)
+      if (not isRvs())
+        return false;  // Without S-mode xSSE is 0 in every mode.
 
       // Effective xSSE selection (RISC-V CFI/Zicfiss):
       // - S:  xSSE = menvcfg.SSE
@@ -705,7 +709,7 @@ namespace WdRiscv
         {
           if (virt)
             return henv and senv;
-          return isRvs() ? (menv and senv) : menv;
+          return menv and senv;
         }
 
       return false;
@@ -742,9 +746,9 @@ namespace WdRiscv
     std::pair<PrivilegeMode, bool> effLdStMode(bool hyper = false) const
     {
       using PM = PrivilegeMode;
-      PM pm = privMode_;
-      bool virt = virtMode_;
-      if (mstatusMprv() and privMode_ == PM::Machine and not nmieOverridesMprv()
+      PM pm = privilegeMode();
+      bool virt = virtMode();
+      if (mstatusMprv() and pm == PM::Machine and not nmieOverridesMprv()
           and not debugModeOverridesMprv())
         {
           pm = mstatusMpp();
@@ -755,7 +759,7 @@ namespace WdRiscv
 
       if (hyper)
         {
-          assert(not virtMode_);
+          assert(not virtMode());
           pm = hstatus_.bits_.SPVP ? PM::Supervisor : PM::User;
           virt = true;
         }
@@ -993,6 +997,15 @@ namespace WdRiscv
     void setAclintDeliverInterrupts(bool flag)
     { aclintDeliverInterrupts_ = flag; markTimerStale(); }
 
+    /// Define the simple interrupt generator: a 32-byte region at the given address that
+    /// raises and lowers platform interrupts on stores (see README).
+    void configInterruptGenerator(uint64_t base)
+    {
+      intGenBase_ = base;
+      intGenSize_ = 0x20;
+      canReceiveInterrupts_ = true;
+    }
+
     /// Set the output file in which to dump the state of accessed
     /// memory lines. Return true on success and false if file cannot
     /// be opened.
@@ -1028,7 +1041,7 @@ namespace WdRiscv
     {
       decoder_.decode(addr, physAddr, inst, di);
       if (di.isMop())
-        di.setShadowStack(isShadowStackEnabled(privMode_, virtMode_));
+        di.setShadowStack(isShadowStackEnabled(privilegeMode(), virtMode()));
     }
 
     /// Return the 32-bit instruction corresponding to the given 16-bit
@@ -1144,6 +1157,16 @@ namespace WdRiscv
     bool getSeiPin() const
     { return seiPin_; }
 
+    /// Set/clear the supervisor external interrupt signal of an APLIC domain in direct
+    /// delivery mode. It is ORed into MIP.SEIP and is separate from the software-writable
+    /// SEIP bit and from the SEI pin (also driven by the IMSIC).
+    void setAplicSei(bool flag)
+    { csRegs_.setAplicSei(flag); }
+
+    /// Set/clear the machine-level APLIC interrupt signal (direct delivery mode).
+    void setAplicMei(bool flag)
+    { csRegs_.setAplicMei(flag); }
+
     /// Set a low priority exception of type fetch or load to be applied to the next
     /// instruction and to be automatically cleared afterwards. The exception may have no
     /// effect if the next instruction encounters a higher priority exception, is
@@ -1179,10 +1202,10 @@ namespace WdRiscv
     bool getToHostAddress(uint64_t& address) const
     { if (toHostValid_) address = toHost_; return toHostValid_; }
 
-    /// Set address to the special address writing to which stops the simulation. Return
-    /// true on success and false on failure (no such address defined).
+    /// Set address to the HTIF fromhost address. Return true on success and false on
+    /// failure (no such address defined).
     bool getFromHostAddress(uint64_t& address) const
-    { if (fromHostValid_) address = toHost_; return fromHostValid_; }
+    { if (fromHostValid_) address = fromHost_; return fromHostValid_; }
 
     /// Return true if given address is an HTIF address.
     bool isHtifAddr(uint64_t a) const
@@ -1253,10 +1276,9 @@ namespace WdRiscv
     bool hasNmiPending() const
     { return nmiPending_; }
 
-    /// Return true if the last execution instruction entered debug
-    /// mode because of a trigger or ebreak or if interrupt/exception.
+    /// Return true if the last executed instruction did not complete.
     bool lastInstructionCancelled() const
-    { return enteredDebugMode_ or hasException_ or hasInterrupt_; }
+    { return enteredDebugMode_ or hasException_ or hasInterrupt_ or criticalErrorStep_; }
 
     /// Return true if the last executed instruction was interrupted.
     bool lastInstructionInterrupted() const
@@ -1494,6 +1516,11 @@ namespace WdRiscv
     uint64_t getTime() const
     { return time_; }
 
+    /// Set the time CSR value. Used by a timing model that drives time from its own clock
+    /// (with autoIncrementTimer(false)).
+    void setTime(uint64_t t)
+    { atomic_ref(time_).store(t, std::memory_order_relaxed); }
+
     /// Return count of traps (exceptions or interrupts) seen by this
     /// hart.
     uint64_t getTrapCount() const
@@ -1689,10 +1716,13 @@ namespace WdRiscv
     bool hasDcsrStep() const
     { return dcsrStep_; }
 
-    /// Enter debug mode if dcsr step unless already there.
+    /// Enter debug mode if dcsr step unless already there. The instruction that resumes
+    /// from debug mode (dret, executed in debug mode) is not the stepped instruction, and
+    /// a hart in the critical-error state executes none.
     void evaluateDebugStep()
     {
-      if (dcsrStep_ and not debugMode_ and not ebreakInstDebug_)
+      if (dcsrStep_ and not debugMode_ and not lastDm_ and not ebreakInstDebug_ and
+          not criticalError_)
         enterDebugMode_(DebugModeCause::STEP, pc_);
     }
 
@@ -1920,7 +1950,7 @@ namespace WdRiscv
     /// deliberately does NOT call this helper -- implicit background recording is not
     /// gated by mstateen0/hstateen0.CTR at all, only explicit SCTRCLR/CSR access is.
     bool ctrStateEnabled() const
-    { return csRegs_.isStateEnabled(CsrNumber::SCTRSTATUS, privMode_, virtMode_); }
+    { return csRegs_.isStateEnabled(CsrNumber::SCTRSTATUS, privilegeMode(), virtMode()); }
 
     /// Return true if the zmmul extension (multiply) is enabled.
     bool isRvzmmul() const
@@ -2165,6 +2195,10 @@ namespace WdRiscv
     bool isRvZalasr() const
     { return extensionIsEnabled(RvExtension::Zalasr); }
 
+    /// Return true if the Ztso extension (total store ordering) is enabled.
+    bool isRvztso() const
+    { return extensionIsEnabled(RvExtension::Ztso); }
+
     /// Return true if the Zilx extension (indexed integer loads) is enabled.
     bool isRvZilx() const
     { return extensionIsEnabled(RvExtension::Zilx); }
@@ -2220,6 +2254,47 @@ namespace WdRiscv
 
     bool isRvSsehv() const
     { return extensionIsEnabled(RvExtension::Ssehv); }
+
+    /// Return true if the Zvtbase extension is enabled.
+    bool isRvzvtbase() const
+    { return extensionIsEnabled(RvExtension::Zvtbase); }
+
+    /// Return true if the Zvt8e extension (TEW=8 tile moves, loads, and stores) is enabled.
+    bool isRvzvt8e() const
+    { return extensionIsEnabled(RvExtension::Zvt8e); }
+
+    /// Return true if the Zvt16e extension (TEW=16 tile moves, loads, and stores) is enabled.
+    bool isRvzvt16e() const
+    { return extensionIsEnabled(RvExtension::Zvt16e); }
+
+    /// Return true if the Zvt64e extension (TEW=64 tile moves, loads, and stores) is enabled.
+    bool isRvzvt64e() const
+    { return extensionIsEnabled(RvExtension::Zvt64e); }
+
+    /// Return true if the Zvti8i32mm extension (Zvt int8 matrix multiply with int32
+    /// accumulators) is enabled.
+    bool isRvzvti8i32mm() const
+    { return extensionIsEnabled(RvExtension::Zvti8i32mm); }
+
+    /// Return true if the Zvtofp8fmm extension (Zvt OCP FP8 matrix multiply with FP32 accumulators) is enabled.
+    bool isRvzvtofp8fmm() const
+    { return extensionIsEnabled(RvExtension::Zvtofp8fmm); }
+
+    /// Return true if the Zvtfp16fmm extension (Zvt FP16 matrix multiply with FP32 accumulators) is enabled.
+    bool isRvzvtfp16fmm() const
+    { return extensionIsEnabled(RvExtension::Zvtfp16fmm); }
+
+    /// Return true if the Zvtbf16fmm extension (Zvt BF16 matrix multiply with FP32 accumulators) is enabled.
+    bool isRvzvtbf16fmm() const
+    { return extensionIsEnabled(RvExtension::Zvtbf16fmm); }
+
+    /// Return true if the Zvtfmm extension (Zvt FP32 matrix multiply with FP32 accumulators) is enabled.
+    bool isRvzvtfmm() const
+    { return extensionIsEnabled(RvExtension::Zvtfmm); }
+
+    /// Return true if the Zvtdmm extension (Zvt FP64 matrix multiply with FP64 accumulators) is enabled.
+    bool isRvzvtdmm() const
+    { return extensionIsEnabled(RvExtension::Zvtdmm); }
 
     /// Return true if current program is considered finished (either
     /// reached stop address or executed exit limit).
@@ -2294,8 +2369,6 @@ namespace WdRiscv
     /// addr to addr + size - 1 inclusive.
     bool hasLr(uint64_t addr, unsigned size) const
     { return memory_.hasLr(hartIx_, addr, size); }
-
-    /// Returns true if this hart as a valid reservation setting addr to its address
 
     /// Cancel load reservation held by this hart (if any). Mark
     /// cause of cancellation which persists until overwritten
@@ -2450,6 +2523,16 @@ namespace WdRiscv
     void misalignedExceptionHasPriority(bool flag)
     { misalHasPriority_ = flag; }
 
+    /// If flag is true, a load/store/AMO whose two parts lie in pages with different
+    /// cacheability takes an address-misaligned exception.
+    void misalOnCacheabilityCross(bool flag)
+    { misalOnCacheabilityCross_ = flag; }
+
+    /// If flag is true, a non-cacheable load/store/AMO that crosses a cache line
+    /// boundary takes an address-misaligned exception.
+    void misalOnNcLineCross(bool flag)
+    { misalOnNcLineCross_ = flag; }
+
     /// By default, we fully translate misaligned accesses first before determining
     /// exceptions arising from the PA. Enabling this flag will make us fully evaluate
     /// the lower address in a misaligned access before translating the higher address.
@@ -2497,6 +2580,15 @@ namespace WdRiscv
     /// Debug method: print address translation table.
     void printPageTable(std::ostream& out) const
     { virtMem_.printPageTable(out); }
+
+    /// Add the lines of the instruction just executed at currPc_ (physical address
+    /// physPc) to the instruction line trace: both lines of one crossing a line.
+    void traceInstructionLines(uint64_t physPc)
+    {
+      memory_.traceInstructionLine(currPc_, physPc);
+      if (memory_.getLineNumber(fetchPhysAddr2_) != memory_.getLineNumber(physPc))
+        memory_.traceInstructionLine(currPc_ + 2, fetchPhysAddr2_);
+    }
 
     /// Trace the last n branches to the given file. No tracing is
     /// done if n is 0.
@@ -2853,16 +2945,39 @@ namespace WdRiscv
                               InterruptCause& cause, PrivilegeMode& nextMode,
                               bool& nextVirt, bool& hvi) const;
 
+    /// Configure the debug module address range.
+    void setDebugModuleAddrRange(uint64_t start, uint64_t end)
+    {
+      dmAddrStart_ = start;
+      dmAddrEnd_ = end;
+    }
+
+    /// Return true if the given physical address is in the debug module address range.
+    bool isDebugModuleAddr(uint64_t pa) const
+    { return pa >= dmAddrStart_ and pa < dmAddrEnd_; }
+
     /// Configure this hart to set its program counter to the given addr on entering debug
     /// mode. If addr bits are all set, then the PC is not changed on entering debug mode.
     void setDebugParkLoop(URV addr)
     { debugParkLoop_ = addr; }
+
+    /// Configure the size of the debug park loop program buffer. See setDebygParkLoop.
+    void setDebugParkLoopBytes(URV bytes)
+    { debugParkLoopBytes_ = bytes; }
 
     /// Return true if the hart is in the debug park loop (DPL): debug park loop is
     /// defined and an EBREAK exception was seen. We leave DPL when ebreak instruction is
     /// executed.
     bool inDebugParkLoop() const
     { return inDebugParkLoop_; }
+
+    /// Return true if given physical address is in the debug park loop address range.
+    /// Return false if no debug park loop is defined in this hart.
+    bool isParkLoopAddr(uint64_t pa) const
+    {
+      return (hasDebugParkLoop() and pa >= debugParkLoop_ and
+              pa < (debugParkLoop_ + debugParkLoopBytes_));
+    }
 
     /// Configure this hart to set its program counter to the given
     /// addr on encountering a trap (except breakpoint) during debug
@@ -2916,10 +3031,16 @@ namespace WdRiscv
         });
 
       imsic_->attachGInterrupt([this] (bool flag, unsigned guest) {
-	  URV gip = csRegs_.peekHgeip();
-	  gip = flag ? (gip | (URV(1) << guest)) :  (gip & ~(URV(1) << guest));
-	  csRegs_.poke(CsrNumber::HGEIP, gip);
+	  setHgeipBit(guest, flag);
         });
+    }
+
+    /// Set or clear the given guest external interrupt bit in HGEIP.
+    void setHgeipBit(unsigned guest, bool flag)
+    {
+      URV gip = csRegs_.peekHgeip();
+      gip = flag ? (gip | (URV(1) << guest)) :  (gip & ~(URV(1) << guest));
+      csRegs_.poke(CsrNumber::HGEIP, gip);
     }
 
     void attachPci(std::shared_ptr<Pci> pci)
@@ -2981,12 +3102,13 @@ namespace WdRiscv
 
     /// Writes line into memory.
     template <McmMem C>
-    bool mcmCacheWriteback(uint64_t addr, const std::vector<uint8_t>& rtlData)
+    bool mcmCacheWriteback(uint64_t addr, const std::vector<uint8_t>& rtlData,
+                           uint64_t rtlMask = 0, bool exact = true)
     {
       addr = clearSteeBits(addr);
       static_assert(C == McmMem::Data);
       auto& cache = getMcmCache<C>();
-      return cache.writebackLine(addr, rtlData);
+      return cache.writebackLine(addr, rtlData, rtlMask, exact);
     }
 
     /// Poke given byte if corresponding line is in the cache. Otherwise, no-op.
@@ -3046,6 +3168,12 @@ namespace WdRiscv
     void configVectorTrapVtype(bool flag)
     { vecRegs_.configVectorTrapVtype(flag); }
 
+    /// Configure the matrix (Zvt) unit: Set the tile dimension TE (tile elements).
+    /// The tile state occupies 16*TE*TE bytes. Caller must check that TE is a power
+    /// of 2, at least 4, and at most VLEN/4.
+    void configMatrix(unsigned te)
+    { zvtState_.config(te); }
+
     /// When flag is true, use binary tree reduction for vfredusum and vfwredusum.
     void configVectorFpUnorderedSumRed(ElementWidth ew, bool flag)
     { vecRegs_.configVectorFpUnorderedSumRed(ew, flag); }
@@ -3053,6 +3181,16 @@ namespace WdRiscv
     /// If flag is true, apply NaN canonicalization to vfredusum/vfwredusum result.
     void configVectorFpUnorderedSumCanonical(ElementWidth ew, bool flag)
     { vecRegs_.configVectorFpUnorderedSumCanonical(ew, flag); }
+
+    /// If flag is true, vfredusum/vfwredusum with vl > 0 and no active element
+    /// return vs1[0] unchanged and raise no flags.
+    void configVectorFpUnorderedSumNoActivePassthrough(ElementWidth ew, bool flag)
+    { vecRegs_.configVectorFpUnorderedSumNoActivePassthrough(ew, flag); }
+
+    /// If flag is true, tree-mode vfredusum/vfwredusum add the elements of the
+    /// row with 64-bit chunk folding.
+    void configVectorFpUnorderedSum256bChunk64bFold(ElementWidth ew, bool flag)
+    { vecRegs_.configVectorFpUnorderedSum256bChunk64bFold(ew, flag); }
 
     /// Configure the RVBNA (bulk-normalized dot-product) partition size (n) for the given
     /// SEW. Unset (0, the default) means exactly one partition (n = vlmax).
@@ -3161,6 +3299,35 @@ namespace WdRiscv
     bool traceOn() const
     { return traceOn_; }
 
+    /// Snapshot support: the state of a run that is not architectural. Whether the
+    /// region of interest is active, the executed instruction count (with --roi the
+    /// snapshot's "po" holds the ROI count instead) and the position within the time
+    /// tick (see tickTime).
+    struct RunState
+    {
+      bool roiActive = false;
+      uint64_t execCount = 0;
+      uint64_t timeSample = 0;
+    };
+
+    RunState getRunState() const
+    { return RunState{traceOn_, execCount_, timeSample_}; }
+
+    /// Without --roi the executed instruction count is the snapshot's "po", as
+    /// for older snapshots: in a snapshot taken with --roi, where "po" holds the
+    /// ROI count, it would otherwise become the count since boot, while the
+    /// --snapshotperiod (and -m) counts of a run without --roi from such a
+    /// snapshot are counted from its ROI count.
+    void setRunState(const RunState& state)
+    {
+      if (hasRoiRange_)
+        {
+          traceOn_ = state.roiActive;
+          execCount_ = state.execCount;
+        }
+      timeSample_ = state.timeSample;
+    }
+
     /// Fetch an instruction from the given virtual address. Return ExceptionCause::None
     /// on success. Return exception cause on fail. If successful set pysAddr to the
     /// physical address corresponding to the given virtual address, gPhysAddr to the
@@ -3180,8 +3347,13 @@ namespace WdRiscv
             isImsicAddr(addr) or
             isPciAddr(addr) or
             isAplicAddr(addr) or
-            isIommuAddr(addr);
+            isIommuAddr(addr) or
+            isIntGenAddr(addr);
     }
+
+    /// Return true if the given address is in the range of the interrupt generator.
+    bool isIntGenAddr(uint64_t addr) const
+    { return addr - intGenBase_ < intGenSize_; }
 
     /// Return true if the given address is in the range of the ACLINT device.
     bool isAclintAddr(uint64_t addr) const
@@ -3234,6 +3406,7 @@ namespace WdRiscv
     void setPrivilegeMode(PrivilegeMode m)
     {
       privMode_ = m;
+      updateBigEndian();   // Data endianness follows the mode (MBE/SBE/UBE).
       applySpmcntrpmf();   // Mode filtering for MCYCLE/MINSTRET
     }
 
@@ -3409,6 +3582,11 @@ namespace WdRiscv
     void setCoherentIcache(bool flag)
     { coherentIcache_ = flag; }
 
+    /// If flag is true, a page table walk does not set A/D in a NAPOT leaf PTE when
+    /// another PTE of the same NAPOT range already has them (see VirtMem).
+    void setNapotAdFromAlias(bool flag)
+    { virtMem_.setNapotAdFromAlias(flag); }
+
     /// Support early fetch of opcodes in MCM mode.
     bool mcmDecode(uint64_t tag, uint64_t addr, unsigned size)
     {
@@ -3499,7 +3677,41 @@ namespace WdRiscv
       return 0;
     }
 
+    /// Return true if PMPADDR/PMPCFG CSRs are configured correctly and
+    /// false otherwise.
+    bool checkPmpCsrs() const;
+
+    /// Return true if this hart is in machine (M) privilege.
+    bool mPriv() const
+    { return privMode_ == PrivilegeMode::Machine; }
+
+    /// Return true if this hart machine is in supervisor (S, same as HS) privilege.
+    bool sPriv() const
+    { return privMode_ == PrivilegeMode::Supervisor and not virtMode_; }
+
+    /// Return true if this hart is in user (U) privilege.
+    bool uPriv() const
+    { return privMode_ == PrivilegeMode::User and not virtMode_; }
+
+    /// Return true if the machine is in virtual supervisor (VS) privilege.
+    bool vsPriv() const
+    { return privMode_ == PrivilegeMode::Supervisor and virtMode_; }
+
+    /// Return true if the machine is in virtual user (VU) privilege.
+    bool vuPriv() const
+    { return privMode_ == PrivilegeMode::User and virtMode_; }
+
   protected:
+
+    /// Return true if data access (ld/st) of the given physical address is being done in
+    /// debug mode and is exempted from PMP/PMA checks.
+    bool exemptedDebugModeDataAcc(uint64_t pa) const
+    { return inDebugParkLoop() and (isDebugModuleAddr(pa) or dmRelaxedPriv_); }
+
+    /// Return true if the fetch from the given physical address is being done in debug
+    /// mode and is exempted from PMP/PMA checks.
+    bool exemptedDebugModeFetch(uint64_t pa) const
+    { return inDebugParkLoop() and (isParkLoopAddr(pa) or dmRelaxedPriv_); }
 
     /// Support memory consistency model (MCM) instruction cache. Read 2 bytes from the
     /// given address (must be even) into inst. Return true on success.  Return false if
@@ -3677,7 +3889,7 @@ namespace WdRiscv
     /// privilege mode in MSTATUS.MPP
     PrivilegeMode effectivePrivilege() const
     {
-      PrivilegeMode pm = privMode_;
+      PrivilegeMode pm = privilegeMode();
       if (mstatusMprv() and not nmieOverridesMprv())
 	pm = mstatusMpp();
       return pm;
@@ -3843,11 +4055,18 @@ namespace WdRiscv
     /// Helper to reset.
     void resetVector();
 
+    /// Called on reset or when the VTYPE CSR changes. Update the cached
+    /// values in VecRegs corresponding to the fileds of VTYPE.
+    void updateCachedVtype();
+
+    // Make cached matrix (Zvt) engine parameters match the value of the MTYPE CSR.
+    void updateCachedMtype();
+
     // Return true if FS field of mstatus is not off.
     bool isFpEnabled() const
     {
       auto fpOff = unsigned(FpStatus::Off);
-      if (virtMode_)
+      if (virtMode())
 	return mstatus_.bits_.FS != fpOff and vsstatus_.bits_.FS != fpOff;
       return mstatus_.bits_.FS != fpOff;
     }
@@ -3931,7 +4150,7 @@ namespace WdRiscv
     bool isVecEnabled() const
     {
       auto vecOff = unsigned(VecStatus::Off);
-      if (virtMode_)
+      if (virtMode())
 	return mstatus_.bits_.VS != vecOff and vsstatus_.bits_.VS != vecOff;
       return mstatus_.bits_.VS != vecOff;
     }
@@ -3945,6 +4164,24 @@ namespace WdRiscv
 #ifndef FAST_SLOPPY
       setVecStatus(VecStatus::Dirty);
 #endif
+    }
+
+    // Set the MS field of MSTATUS to the given value.
+    void setMatStatus(MatStatus value);
+
+    // Return true if MS field of mstatus (and of vsstatus in virtual mode) is not off.
+    bool isMatEnabled() const
+    {
+      auto off = unsigned(MatStatus::Off);
+      if (virtMode())
+	return mstatus_.bits_.MS != off and vsstatus_.bits_.MS != off;
+      return mstatus_.bits_.MS != off;
+    }
+
+    // Mark MS fields of MSTATUS as dirty.
+    void markMsDirty()
+    {
+      setMatStatus(MatStatus::Dirty);
     }
 
     // Similar to isVecLegal but also saves copy of vstart ahead of
@@ -3968,7 +4205,7 @@ namespace WdRiscv
     /// Update cached MSTATUS if non-virtual and VSSTATUS if virtual.
     void updateCachedSstatus()
     {
-      if (virtMode_)
+      if (virtMode())
 	updateCachedVsstatus();
       else
 	updateCachedMstatus();
@@ -3991,11 +4228,6 @@ namespace WdRiscv
 
     /// Update big endian mode.
     void updateBigEndian();
-
-    /// Helper to reset: Return count of implemented PMP registers.
-    /// If one PMP register is implemented, make sure they are all
-    /// implemented.
-    unsigned countImplementedPmpRegisters() const;
 
     /// Helper to reset: Enable/disable extensions based on the bits
     /// of the MISA CSR.
@@ -4123,18 +4355,18 @@ namespace WdRiscv
     /// Return true if configuration would allow reentrant behavior for breakpoints.
     bool isBreakpInterruptEnabled() const
     {
-      if (privMode_ == PrivilegeMode::Machine)
+      if (mPriv())
         return mstatus_.bits_.MIE;
 
       URV medeleg = 0, hedeleg = 0;
       if (peekCsr(CsrNumber::MEDELEG, medeleg))
         medeleg &= (1 << URV(ExceptionCause::BREAKP));
-      if (privMode_ == PrivilegeMode::Supervisor and not virtMode_)
+      if (sPriv())
         return medeleg? mstatus_.bits_.SIE : true;
 
       if (peekCsr(CsrNumber::HEDELEG, hedeleg))
         hedeleg &= (1 << URV(ExceptionCause::BREAKP));
-      if (privMode_ == PrivilegeMode::Supervisor and virtMode_)
+      if (vsPriv())
         return (medeleg & hedeleg)? vsstatus_.bits_.SIE : true;
 
       return true; // Never reentrant in user mode.
@@ -4193,7 +4425,8 @@ namespace WdRiscv
     ExceptionCause determineLoadException(uint64_t& addr1, uint64_t& addr2,
                                           uint64_t& gaddr1, uint64_t& gaddr2,
 					  unsigned ldSize, bool hyper,
-                                          bool amo = false, unsigned elemIx = 0,
+                                          bool amo = false, bool isLr = false,
+                                          unsigned elemIx = 0,
                                           bool moreFields = false);
 
     /// Helper to load method. Vaddr is the virtual address. Paddr1 is the physical
@@ -4217,9 +4450,10 @@ namespace WdRiscv
     /// given virtual address, which is a load for Read, a store for Write and both for
     /// AmoSwap. Return true, with addr set to the physical address, if the access may
     /// proceed. Return false if an exception is taken or a breakpoint or enter-debug
-    /// trigger trips.
+    /// trigger trips. If storeVal is not null, also check the store-data triggers
+    /// against the value it points to.
     bool ssAccessAllowed(const DecodedInst* di, uint64_t& addr, uint64_t size,
-                         Pma::Attrib attrib);
+                         Pma::Attrib attrib, const URV* storeVal = nullptr);
 
     /// Helper to ssAccessAllowed: return the exception of a shadow-stack access at the
     /// given pointer-masked virtual address, setting addr to the physical address.
@@ -4235,6 +4469,15 @@ namespace WdRiscv
     template<typename STORE_TYPE>
     bool store(const DecodedInst* di, URV addr, STORE_TYPE value, bool amoLock = true);
 
+    /// Helper to the pair CAS instructions (amocas.d on RV32, amocas.q on RV64) which write
+    /// two STORE_TYPE halves at addr and addr + sizeof(STORE_TYPE) as one atomic access.
+    /// Evaluate the store address/data triggers of both halves before either one is
+    /// written so that a trigger cannot fire with memory half updated. Return true if a
+    /// trigger tripped, in which case nothing must be written.
+    template<typename STORE_TYPE>
+    bool pairStoreTriggerTripped(const DecodedInst* di, URV addr, STORE_TYPE lowVal,
+                                 STORE_TYPE highVal);
+
     /// For use by performance model.
     template<typename STORE_TYPE>
     bool fastStore(const DecodedInst* di, uint64_t addr, STORE_TYPE value);
@@ -4244,7 +4487,9 @@ namespace WdRiscv
     /// mapped register masking.
     ExceptionCause determineStoreException(uint64_t& addr1, uint64_t& addr2,
                                            uint64_t& gaddr1, uint64_t& gaddr2,
-					   unsigned stSize, bool hyper, bool amo = false);
+					   unsigned stSize, bool hyper, bool amo = false,
+                                           bool isSc = false,
+                                           unsigned elemIx = 0, bool moreFields = false);
 
     /// Helper to store method. Vaddr is the virtual address. Paddr1 is the physical
     /// address.  Paddr2 is identical to paddr1 for non-page-crossing sores; otherwise, it
@@ -4278,6 +4523,12 @@ namespace WdRiscv
     /// virtual or illegal instruction exception and false otherwise.
     bool imsicTrap(const DecodedInst* di, CsrNumber csr, bool virtMode);
 
+    /// Return true if csr is an sireg* accessed from VS-mode (really a vsireg*) while
+    /// vsiselect designates a register that is inaccessible at VS level: a failed access
+    /// then raises a virtual-instruction exception whatever the HS-level siselect holds
+    /// (AIA CSRs.adoc, vsireg2-6 with vsiselect 0x30-0x3F, and 0x70-0xFF).
+    bool vsSiregInaccessible(CsrNumber csr) const;
+
     /// If csr is *topei or *ireg and this hart has an IMSIC, return a lock held on the
     /// IMSIC so that the read and the write of a CSR instruction are atomic with respect
     /// to MSI writes from other harts. Otherwise return an empty lock.
@@ -4304,6 +4555,11 @@ namespace WdRiscv
     /// Helper to CSR instructions: return true if given CSR is writebale in the given
     /// privielge level and virtual (V) mode and false otherwise.
     bool isCsrWriteable(CsrNumber csr, PrivilegeMode mode, bool virtMode) const;
+
+    /// Return the CSR that a write to the given CSR reaches: through Smcdeleg, the
+    /// counter state a non-virtual sireg* reaches at the current SISELECT value (see
+    /// CsRegs::counterDelegTarget), otherwise the given CSR.
+    CsrNumber csrWriteTarget(CsrNumber csr, bool virtMode) const;
 
     /// Helper to CSR instructions: Write csr and integer register if csr is writeable.
     void doCsrWrite(const DecodedInst* di, CsrNumber csr, URV csrVal,
@@ -4446,8 +4702,9 @@ namespace WdRiscv
     /// performance monitors).
     void accumulateInstructionStats(const DecodedInst&);
 
-    /// Collect exception/interrupt stats.
-    void accumulateTrapStats(bool isNmi);
+    /// Collect exception/interrupt stats of a trap with the given cause, as written to
+    /// a cause register (most significant bit set for an interrupt).
+    void accumulateTrapStats(URV cause);
 
     /// Update performance counters: Enabled counters tick up
     /// according to the events associated with the most recent
@@ -4497,11 +4754,15 @@ namespace WdRiscv
                            bool nextVirt, URV pc, bool hvi);
 
     /// Start a non-maskable interrupt. Return true if successful. Return false
-    /// if Smrnmi and nmis are disabled. "interrupt" classifies the underlying event for
-    /// Smctr/Ssctr trap-entry recording purposes (true: TYPE 2 Interrupt, false: TYPE 1
-    /// Exception) -- see the call sites for why each one passes what it does; it has no
-    /// effect unless isRvsmctr()/isRvssctr().
+    /// if Smrnmi and nmis are disabled. With isDoubleTrap, deliver to the RNMI handler
+    /// the unexpected trap of the given cause, an interrupt if "interrupt" is true and an
+    /// exception otherwise (Smdbltrp).
     bool initiateNmi(URV cause, URV pc, bool isDoubleTrap = false, bool interrupt = true);
+
+    /// Put this hart in the critical-error state (Smdbltrp), or keep it there, with the
+    /// pc at the given value and no other state changed. Enter Debug Mode with cause 7
+    /// if dcsr.cetrig is set, and otherwise throw the critical-error stop.
+    void enterCriticalError(URV pc);
 
     /// interrupts without considering the delegation registers.
     void undelegatedInterrupt(URV cause, URV pcToSave, URV nextPc);
@@ -4541,10 +4802,12 @@ namespace WdRiscv
     /// save (address of instruction causing the asynchronous
     /// exception or the instruction to resume after asynchronous
     /// exception is handled). The info and info2 value holds additional
-    /// information about an exception.
+    /// information about an exception. vsLevel marks a VS-level interrupt, given by its
+    /// VS-level cause, that VS-mode sees with its S-level cause.
     void initiateTrap(const DecodedInst* di, bool interrupt, URV cause,
                       PrivilegeMode nextMode, bool nextVirt,
-                      URV pcToSave, URV info, uint64_t info2 = 0);
+                      URV pcToSave, URV info, uint64_t info2 = 0,
+                      bool vsLevel = false);
 
     /// Helper to initiateTrap supporting ACLIC table vectored mode. Called when
     /// MTVEC/STVEC mode is table-vectored (3) to determine the interrupt handler PC.
@@ -4594,8 +4857,11 @@ namespace WdRiscv
     /// Check address associated with an atomic memory operation (AMO) instruction. Return
     /// true if AMO access is allowed. Return false triggering an exception if address is
     /// misaligned.  If successful, the given virtual addr is replaced by the translated
-    /// physical address.
-    ExceptionCause validateAmoAddr(uint64_t& addr, uint64_t& gaddr, unsigned accessSize);
+    /// physical address. If the translation or the physical memory checks fail, faultAddr
+    /// is set to the virtual address of the part of the access that faulted (the start of
+    /// the second page when only the second page of a page-crossing access faults).
+    ExceptionCause validateAmoAddr(uint64_t& addr, uint64_t& gaddr, uint64_t& faultAddr,
+                                   unsigned accessSize);
 
     /// Perform the load part of an AMO instruction with a value tpye of LOAD_TYPE. Return
     /// true on success putting the sign extended loaded value in val. Return false if a
@@ -4651,6 +4917,17 @@ namespace WdRiscv
 
     /// Called when a CLINT address is read.
     void processClintRead(uint64_t addr, unsigned size, uint64_t& val);
+
+    /// Return true if a load or store of the given size may access the interrupt
+    /// generator register at the given address. Other accesses take an access fault.
+    bool intGenAccessOk(uint64_t addr, unsigned size) const;
+
+    /// Return true if the given value may be stored to the interrupt generator register
+    /// at the given address: reserved bits are zero and a guest number is in 1..GEILEN.
+    bool intGenWriteOk(uint64_t addr, uint32_t value) const;
+
+    /// Store the given value to the interrupt generator register at the given address.
+    void intGenWrite(uint64_t addr, uint32_t value);
 
     /// Mask to extract shift amount from a integer register value to use
     /// in shift instructions. This returns 0x1f in 32-bit more and 0x3f
@@ -4777,6 +5054,15 @@ namespace WdRiscv
     template <typename ELEM_TYPE>
     void doVecFpRedSumStride(std::vector<ELEM_TYPE>& elems, unsigned numElems,
                               unsigned numResult);
+
+    /// Sum the first numElems elements (one register row) with 64-bit chunk
+    /// folding and leave the sum in elems[0]: in every 256-bit chunk the four
+    /// 64-bit pieces are added element by element, (p0 + p1) + (p2 + p3), the
+    /// elements of the resulting 64-bit piece are folded as a balanced tree of
+    /// adjacent elements, and the chunk sums are added as a balanced tree of
+    /// adjacent chunks.
+    template <typename ELEM_TYPE>
+    void doVecFpRedSum256bChunk64bFold(std::vector<ELEM_TYPE>& elems, unsigned numElems);
 
     /// Emit a trace record for the given branch instruction or trap in the
     /// branch trace file.
@@ -5143,6 +5429,14 @@ namespace WdRiscv
     /// Code common to execVsetvli, and execVsetvl. Return true on success and false if an
     /// illegal instruction trap must be taken.
     bool vsetvl(unsigned rd, unsigned rs1, URV vtypeVal);
+
+    /// Return true if the given VTYPE value is legal according to vsetvl semantics:
+    /// VILL bit clear, no reserved bits set, ALTFMT only if supported and SEW < 32,
+    /// and SEW/LMUL supported by the implementation.
+    bool isLegalVtype(URV vtypeVal) const;
+
+    /// Return true if VTYPE.ALTFMT is supported by any of the enabled extensions.
+    bool isAltfmtSupported() const;
 
     void execVsetvli(const DecodedInst*);
     void execVsetivli(const DecodedInst*);
@@ -6820,6 +7114,134 @@ namespace WdRiscv
     // Ssctr
     void execSctrclr(const DecodedInst*);
 
+    // Zvtbase
+    void execMsettn(const DecodedInst*);
+    void execMsettm(const DecodedInst*);
+    void execMsettk(const DecodedInst*);
+    void execMsetmtypei(const DecodedInst*);
+    void execMsetmtype(const DecodedInst*);
+
+    /// Helper to execMsetmtype*: Set VL to 0 and VTYPE/MTYPE to the given values
+    /// adjusted according to the msetmtype[i] rules of the Zvt spec. Return true on
+    /// success. Return false without changing any state if the resulting configuration
+    /// is illegal and the vector unit is configured to trap on an illegal VTYPE (instead
+    /// of setting VTYPE.VILL): caller must take an illegal instruction trap.
+    bool msetmtype(URV mtypeVal, URV vtypeVal);
+
+    /// Zvt: The vset[i]vl[i] instructions write zero to the MTYPE CSR. No-op if Zvtbase
+    /// is not enabled.
+    void clearMtype();
+
+    // Zvt load/store tile subset to memory.
+    void execVtle8(const DecodedInst*);
+    void execVtle16(const DecodedInst*);
+    void execVtle32(const DecodedInst*);
+    void execVtle64(const DecodedInst*);
+    void execVtse8(const DecodedInst*);
+    void execVtse16(const DecodedInst*);
+    void execVtse32(const DecodedInst*);
+    void execVtse64(const DecodedInst*);
+
+    /// Return true if tile moves, loads, and stores with the given tile element width
+    /// (in bits) are supported: TEW=32 by Zvtbase, TEW=8 by Zvt8e, TEW=16 by Zvt16e, and
+    /// TEW=64 by Zvt64e.
+    bool isZvtTewSupported(unsigned tewBits) const;
+
+    /// Return true if the given SEW (in bits) and TWIDEN (1, 2, or 4) combination is
+    /// supported by one of the implemented Zvt extensions: 32/1 (Zvtbase), 8/1 (Zvt8e),
+    /// 16/1 (Zvt16e), 64/1 (Zvt64e), 8/4 (Zvti8i32mm, Zvtofp8fmm), and 16/2 (Zvtfp16fmm,
+    /// Zvtbf16fmm). All other combinations are reserved.
+    bool isZvtSewTwidenSupported(unsigned sewBits, unsigned twiden) const;
+
+    /// Return true if it is legal to execute a Zvt tile load/store instruction
+    /// with the given element width.
+    bool isLegalTileLdSt(ElementWidth eew);
+
+    /// Helper to execVtle*: Load tile subset from memory. Return true on success and
+    /// false on exception/trigger.
+    template <typename ELEM_TYPE>
+    bool tileLoad(const DecodedInst* di);
+
+    /// Helper to execVtse*: Store tile subset to memory. Return true on success and
+    /// false on exception/trigger.
+    template <typename ELEM_TYPE>
+    bool tileStore(const DecodedInst* di);
+
+    // Zvt move tile subset between tile state and vector registers.
+    void execVtmv_v_t(const DecodedInst*);
+    void execVtmv_t_v(const DecodedInst*);
+
+    /// Return true if it is legal to execute a Zvt tile move (vtmv.v.t/vtmv.t.v)
+    /// instruction with the given vector register operand. Take an illegal
+    /// instruction trap and return false if not legal.
+    bool checkTileMove(const DecodedInst* di, unsigned vecReg);
+
+    /// Helper to execVtmv_v_t: Move tile subset to vector register group.
+    template <typename ELEM_TYPE>
+    void vtmv_v_t(unsigned vd, uint64_t tss, unsigned group);
+
+    /// Helper to execVtmv_t_v: Move vector register group to tile subset. Return
+    /// true if a tile element was written.
+    template <typename ELEM_TYPE>
+    bool vtmv_t_v(unsigned vs2, uint64_t tss, unsigned group);
+
+    // Zvt matrix tile-zero.
+    void execVtzero(const DecodedInst*);
+
+    // Zvt context discard: Set MSTATUS.MS (and VSSTATUS.MS if V=1) to Initial.
+    void execVtdiscard(const DecodedInst*);
+
+    // Zvti8i32mm integer matrix multiply.
+    void execVtmmu_tvv(const DecodedInst*);
+    void execVtmms_tvv(const DecodedInst*);
+
+    /// Return true if it is legal to execute a Zvt matrix arithmetic instruction with
+    /// the given operands and the current vtype/mtype; otherwise, take an illegal
+    /// instruction trap and return false. Required SEW and TWIDEN are given.
+    bool checkMatmul(const DecodedInst* di, unsigned sewBits, unsigned twiden);
+
+    /// Set the elements of the given tile outside [0, tm-1] x [0, tn-1] to all ones if
+    /// the tail-agnostic policy is all-ones. Leave them undisturbed otherwise.
+    template <typename ELEM_TYPE>
+    void tileTail(unsigned tile, unsigned tm, unsigned tn);
+
+    /// Helper to execVtmm*: Integer matrix multiply-accumulate C += A^T * B where C
+    /// is a TEW=32 tile and A (vs2) and B (vs1) hold tk rows of 8-bit elements.
+    template <typename A_TYPE, typename B_TYPE>
+    void vtmmInt(unsigned tile, unsigned vs2, unsigned vs1);
+
+    /// Common code for vtmmu.tvv and vtmms.tvv.
+    void execVtmmInt(const DecodedInst* di, bool signedA);
+
+    // Zvt floating point matrix multiply.
+    void execVtfmm_tvv(const DecodedInst*);
+    void execVtfmm_alt_tvv(const DecodedInst*);
+
+    /// Common code for vtfmm.tvv and vtfmm.alt.tvv.
+    void execVtfmm(const DecodedInst* di, bool alt);
+
+    /// Helper to execVtfmm: C += A^T * B for SEW <= 16. Products are combined using
+    /// RVBNA (with n = KMAX) and the result is added to the FP32 accumulator rounding
+    /// to odd. FT is the format (BFloat16 or Float16) of the multiplicands given to
+    /// RVBNA. If ofp8 is true, the 8-bit multiplicands are OCP FP8 (E4M3 if aE4m3/bE4m3
+    /// is true and E5M2 otherwise) and are converted to BFloat16 before RVBNA.
+    template <typename FT>
+    void vtfmmBna(unsigned tile, unsigned vs2, unsigned vs1, bool ofp8, bool aE4m3,
+                  bool bE4m3);
+
+    /// Helper to execVtfmm: C += A^T * B for SEW >= 32 (FT is float or double).
+    /// Products are rounded to TEW bits then added to the accumulator using the
+    /// rounding mode in FRM.
+    template <typename FT>
+    void vtfmmIeee(unsigned tile, unsigned vs2, unsigned vs1);
+
+    /// Helper to execVtzero: Zero the tm by tn sub-matrix of the given tile, where
+    /// tn = min(vl, ETE). Tile elements outside that sub-matrix (tail) are set to all
+    /// ones if the tail-agnostic policy is all-ones; otherwise they are left
+    /// undisturbed. Return true if any tile element was written.
+    template <typename ELEM_TYPE>
+    bool vtzero(unsigned tile);
+
     /// Smctr/Ssctr: called once per instruction from every top-level execution loop
     /// (untilAddress/simpleRunWithLimit/simpleRunNoLimit/singleStep), only for an
     /// instruction that has just actually retired without trapping. Derives the
@@ -7043,6 +7465,7 @@ namespace WdRiscv
     void resetExecInfo()
     {
       triggerTripped_ = enteredDebugMode_ = hasInterrupt_ = hasException_ = false;
+      criticalErrorStep_ = false;
       ldStTriggerTripped_ = false;
       zeroTvalBreakp_ = false;
       ebreakInstDebug_ = false;
@@ -7061,7 +7484,13 @@ namespace WdRiscv
       vecRegs_.clearTraceData();
     }
 
-    void countBasicBlocks(bool isBranch, uint64_t physPc);
+    void countBasicBlocks(bool newBlock, uint64_t physPc);
+
+    /// Return true if the given instruction transfers control, so that the
+    /// next one starts a basic block. Traps do the same (see initiateTrap).
+    static bool endsBasicBlock(const DecodedInst& di)
+    { return di.isBranch() or di.isXRet() or di.instId() == InstId::mnret; }
+
     void dumpInitState(const char* tag, uint64_t vaddr, uint64_t paddr);
 
     /// Enable given extension.
@@ -7084,6 +7513,8 @@ namespace WdRiscv
     CsRegs<URV> csRegs_;         // Control and status registers.
     FpRegs fpRegs_;              // Floating point registers.
     VecRegs vecRegs_;            // Vector register file.
+
+    ZvtState zvtState_;          // Matrix tile state (Zvt extension).
 
     Syscall<URV>& syscall_;
 
@@ -7126,6 +7557,15 @@ namespace WdRiscv
     bool aclintSiOnReset_ = false;
     bool aclintDeliverInterrupts_ = true;
     std::function<Hart<URV>*(unsigned ix)> indexToHart_ = nullptr;
+
+    // Simple interrupt generator registers: version, platform interrupts, guest interrupts.
+    static constexpr uint64_t intGenVersionOffset_ = 0;
+    static constexpr uint64_t intGenPlatformOffset_ = 4;
+    static constexpr uint64_t intGenGuestOffset_ = 8;
+    // Bits of the platform-interrupt register that select MEIP, SEIP, MSIP and SSIP.
+    static constexpr uint32_t intGenPlatformSelect_ = (1 << 11) | (1 << 9) | (1 << 3) | (1 << 1);
+    uint64_t intGenBase_ = 0;
+    uint64_t intGenSize_ = 0;   // Region size: zero if there is no interrupt generator.
 
     // Non-zero bits correspond to interrupts in MIP that should be deferred (not taken).
     // This supports the test-bench which would want to synchronize the delivery of
@@ -7185,6 +7625,7 @@ namespace WdRiscv
     // Fast-path state for processTimerInterrupt (called every instruction); see there.
     uint64_t nextTimerDeadline_ = 0;   // time_ at/after which a timer MIP bit may flip.
     bool timerStateStale_ = true;      // A timer input changed; force a full re-eval.
+    uint64_t lastTimerEvalTime_ = 0;   // time_ at the last full timer evaluation.
     uint64_t exceptionCount_ = 0;
     uint64_t interruptCount_ = 0;   // Including non-maskable interrupts.
     uint64_t nmiCount_ = 0;
@@ -7225,6 +7666,7 @@ namespace WdRiscv
     PrivilegeMode lastPriv_ = PrivilegeMode::Machine;   // Priv mode before current inst.
 
     URV ldStAddr_ = 0;              // Addr of data of most recent ld/st inst.
+    unsigned zilsdAddrOffset_ = 0;  // RV32 Zilsd ld/sd: 4 while accessing the second word, else 0.
     uint64_t ldStPhysAddr1_ = 0;    // Physical address
     uint64_t ldStPhysAddr2_ = 0;    // Physical address of 2nd page across page boundary.
     unsigned ldStSize_ = 0;         // Non-zero if ld/st/atomic.
@@ -7266,14 +7708,24 @@ namespace WdRiscv
     bool debugMode_ = false;         // True when in debug mode.
     bool dcsrStepIe_ = false;        // True if stepie bit set in dcsr.
     bool dcsrStep_ = false;          // True if step bit set in dcsr.
+
+    // CSR values (indexed by CSR number) right after the last reset. A snapshot leaves out
+    // the CSRs that are 0 and were 0 after reset, since loading a snapshot starts from reset.
+    std::vector<URV> postResetCsrs_;
     bool ebreakInstDebug_ = false;   // True if debug mode entered from ebreak.
     URV debugParkLoop_ = ~URV(0);    // Jump to this address on entering debug mode.
     URV debugTrapAddr_ = ~URV(0);    // Jump to this address on exception in debug mode.
+    URV debugParkLoopBytes_ = 64;    // Size of the debug park loop (program buffer).
+    URV dmAddrStart_ = 0;            // Start of debug module address range.
+    URV dmAddrEnd_ = 0;              // End of debug module address range.
     bool debugModeXretIllegal_ = false;
     bool enteredDebugMode_ = false;  // True if entered debug mode because of trigger or ebreak.
     bool lastDm_ = false;            // True if in debug-mode before current inst
+    bool criticalError_ = false;     // In the critical-error state (Smdbltrp), until reset.
+    bool criticalErrorStep_ = false; // The last step entered, or stayed in, the critical-error state.
 
     bool inDebugParkLoop_ = false;    // True if BREAKP exception goes to DPL.
+    bool dmRelaxedPriv_ = false;      // True if debug module abstractcs.relaxed priv is set.
 
     bool clearMtvalOnIllInst_ = false;
     bool clearMtvalOnEbreak_ = false;
@@ -7328,6 +7780,8 @@ namespace WdRiscv
 
     bool misalDataOk_ = true;
     bool misalHasPriority_ = true;
+    bool misalOnCacheabilityCross_ = false;  // Misal exception on cacheable/non-cacheable page cross.
+    bool misalOnNcLineCross_ = false;        // Misal exception on non-cacheable line cross.
     bool trapNonZeroVstart_ = true;  // Trap if vstart > 0 in arith vec instructions
     bool trapOobVstart_ = false;     // Trap if vstart out of bounds: vstart >= VLMAX
     bool logMaskedVecLoad_ = false;
@@ -7338,6 +7792,7 @@ namespace WdRiscv
     bool vstimecmpActive_ = false;   // True if VSTIMECMP CSR is implemented.
 
     bool traceOn_ = true;
+    uint64_t fetchPhysAddr2_ = 0;  // Physical address of the upper half of the last fetch.
     bool traceFileActive_ = false;   // An instruction-trace file is being written.
     uint64_t traceBegin_ = 0;
     uint64_t traceEnd_ = 0;
@@ -7416,7 +7871,7 @@ namespace WdRiscv
     uint64_t bbPc_ = 0;                 // Entry PC of current basic block.
     uint64_t bbCacheAccess_ = 0;
     uint64_t bbCacheHit_ = 0;
-    bool bbPrevIsBranch_ = true;
+    bool bbPrevIsBranch_ = true;        // Next instruction starts a basic block.
 
     std::unordered_map<uint64_t, BbStat> basicBlocks_; // Map pc to basic-block frequency.
     util::file::SharedFile bbFile_;
@@ -7464,8 +7919,30 @@ namespace WdRiscv
       uint64_t count_ = 0;        // Last total instr associated with this access (instCounter_).
     };
     boost::circular_buffer<CacheRecord> cacheBuffer_;
-    CacheRecord* lastCacheFetch_ = nullptr;
-    CacheRecord* lastCacheData_ = nullptr;
+    uint64_t cachePushCount_ = 0;   // Records ever pushed into cacheBuffer_.
+
+    // Push numbers (1-based, see cachePushCount_) of the last fetch and data
+    // records, 0 if none. Pointers into the circular buffer would silently
+    // refer to a newer record once theirs is overwritten.
+    uint64_t lastCacheFetch_ = 0;
+    uint64_t lastCacheData_ = 0;
+
+    /// Append a record to the cache trace.
+    void pushCacheRecord(const CacheRecord& rec)
+    {
+      cacheBuffer_.push_back(rec);
+      ++cachePushCount_;
+    }
+
+    /// Return the cache trace record with the given push number, or nullptr
+    /// if there is none or it has been overwritten.
+    CacheRecord* cacheRecord(uint64_t pushNum)
+    {
+      uint64_t age = cachePushCount_ - pushNum + 1;  // 1 for the newest record
+      if (pushNum == 0 or age > cacheBuffer_.size())
+        return nullptr;
+      return &cacheBuffer_[cacheBuffer_.size() - age];
+    }
 
     std::shared_ptr<Mcm<URV>> mcm_;    // Memory consistency model.
     std::shared_ptr<PerfApi> perfApi_; // Memory consistency model.

@@ -27,31 +27,34 @@ template <typename URV>
 void
 Hart<URV>::execHfence_vvma(const DecodedInst* di)
 {
-  using PM = PrivilegeMode;
-
   if (not isRvh())
     {
       illegalInst(di);
       return;
     }
 
-  if (virtMode_)
+  if (virtMode())
     {
       virtualInst(di);
       return;
     }
 
-  if (privMode_ == PM::User)
+  if (uPriv())
     {
       illegalInst(di);
       return;
     }
 
+  virtMem_.clearNapotSeen();
   auto& vsTlb = virtMem_.vsTlb_;
   auto& stage2Tlb = virtMem_.stage2Tlb_;
 
   auto vmid = virtMem_.vmid();
   uint32_t wid = steeEnabled_? stee_.secureWorld() : 0;
+
+  // Bits of rs2 above the implemented ASID bits are ignored.
+  auto vsatp = csRegs_.findCsr(CsrNumber::VSATP);
+  URV asidMask = vsatp ? SatpFields<URV>(vsatp->getWriteMask()).bits_.ASID : 0;
 
   if (di->op0() == 0 and di->op1() == 0)
     {
@@ -60,7 +63,7 @@ Hart<URV>::execHfence_vvma(const DecodedInst* di)
     }
   else if (di->op0() == 0 and di->op1() != 0)
     {
-      URV asid = intRegs_.read(di->op1());
+      URV asid = intRegs_.read(di->op1()) & asidMask;
       vsTlb.invalidateAsidVmid(asid, vmid, wid);
       stage2Tlb.invalidateAsidVmid(asid, vmid, wid);
     }
@@ -75,7 +78,7 @@ Hart<URV>::execHfence_vvma(const DecodedInst* di)
     {
       URV addr = intRegs_.read(di->op0());
       uint64_t vpn = virtMem_.pageNumber(addr);
-      URV asid = intRegs_.read(di->op1());
+      URV asid = intRegs_.read(di->op1()) & asidMask;
       vsTlb.invalidateVirtualPageAsid(vpn, asid, wid);
       stage2Tlb.invalidateAsidVmid(asid, vmid, wid);
     }
@@ -86,63 +89,65 @@ template <typename URV>
 void
 Hart<URV>::execHfence_gvma(const DecodedInst* di)
 {
-  using PM = PrivilegeMode;
-
   if (not isRvh())
     {
       illegalInst(di);
       return;
     }
 
-  if (virtMode_)
+  if (virtMode())
     {
       virtualInst(di);
       return;
     }
 
-  if (privMode_ == PM::User or (privMode_ == PM::Supervisor and mstatus_.bits_.TVM == 1))
+  if (uPriv() or (sPriv() and mstatus_.bits_.TVM == 1))
     {
       illegalInst(di);
       return;
     }
 
+  virtMem_.clearNapotSeen();
   auto& stage2Tlb = virtMem_.stage2Tlb_;
   auto& vsTlb = virtMem_.vsTlb_;
 
-  auto vmid = virtMem_.vmid();
   uint32_t wid = steeEnabled_? stee_.secureWorld() : 0;
 
   // Some implementations do not store guest-physical-addresses in the TLB. For those, we
   // over-invalidate.
   bool useGpa = not hfenceGvmaIgnoresGpa_;
 
+  // Bits of rs2 above the implemented VMID bits are ignored.
+  auto hgatp = csRegs_.findCsr(CsrNumber::HGATP);
+  URV vmidMask = hgatp ? HgatpFields<URV>(hgatp->getWriteMask()).bits_.VMID : 0;
+
   // Invalidate whole VS TLB. This is overkill.
   if (di->op0() == 0 and di->op1() == 0)
     {
-      stage2Tlb.invalidateVmid(vmid, wid);
-      vsTlb.invalidateVmid(vmid, wid);
+      stage2Tlb.invalidate();   // rs2 = x0: all VMIDs.
+      vsTlb.invalidate();
     }
   else if (di->op0() == 0 and di->op1() != 0)
     {
-      URV vmid = intRegs_.read(di->op1());
+      URV vmid = intRegs_.read(di->op1()) & vmidMask;
       stage2Tlb.invalidateVmid(vmid, wid);
       vsTlb.invalidateVmid(vmid, wid);
     }
   else if (di->op0() != 0 and di->op1() == 0)
     {
-      URV addr = intRegs_.read(di->op0()) << 2;
+      uint64_t addr = uint64_t(intRegs_.read(di->op0())) << 2;
       uint64_t vpn = virtMem_.pageNumber(addr);
       if (useGpa)
-	stage2Tlb.invalidateVirtualPageVmid(vpn, vmid, wid);
+        stage2Tlb.invalidateVirtualPage(vpn, wid);   // rs2 = x0: all VMIDs.
       else
-        stage2Tlb.invalidateVmid(vmid, wid);
-      vsTlb.invalidateVmid(vmid, wid);
+        stage2Tlb.invalidate();
+      vsTlb.invalidate();
     }
   else
     {
-      URV addr = intRegs_.read(di->op0()) << 2;
+      uint64_t addr = uint64_t(intRegs_.read(di->op0())) << 2;
       uint64_t vpn = virtMem_.pageNumber(addr);
-      URV vmid = intRegs_.read(di->op1());
+      URV vmid = intRegs_.read(di->op1()) & vmidMask;
       if (useGpa)
         stage2Tlb.invalidateVirtualPageVmid(vpn, vmid, wid);
       else
@@ -164,13 +169,13 @@ Hart<URV>::hyperLoad(const DecodedInst* di)
       return;
     }
 
-  if (virtMode_)
+  if (virtMode())
     {
       virtualInst(di);    // Must not be in V mode.
       return;
     }
 
-  if (privMode_ == PrivilegeMode::User and not hstatus_.bits_.HU)
+  if (uPriv() and not hstatus_.bits_.HU)
     {
       illegalInst(di);    // Must not be in User mode unless HSTATUS.HU
       return;
@@ -181,26 +186,35 @@ Hart<URV>::hyperLoad(const DecodedInst* di)
   bool prevTbe2 = virtMem_.bigEndianStage2();
   bool prevMxr = virtMem_.stage1ExecReadable();  // Previous stage1 MXR.
   bool prevVsSum = virtMem_.vsSum();
+  bool prevBigEnd = bigEnd_;
 
   PmaskManager::Mode prevPmm = pmaskManager_.getMode(PrivilegeMode::User, true /* twoStage */);
   virtMem_.setBigEndianStage1(hstatus_.bits_.VSBE);
-  virtMem_.setBigEndianStage2(hstatus_.bits_.VSBE);
+  virtMem_.setBigEndianStage2(mstatus_.bits_.SBE);  // G-stage page tables: SBE.
   virtMem_.setStage1ExecReadable(vsstatus_.bits_.MXR);
   virtMem_.setVsSum(vsstatus_.bits_.SUM);
+  // The explicit access is made with an effective mode of VS (SPVP=1) or VU (SPVP=0), so its
+  // endianness is hstatus.VSBE or vsstatus.UBE.
+  bigEnd_ = hstatus_.bits_.SPVP ? hstatus_.bits_.VSBE : vsstatus_.bits_.UBE;
 
   // In U-mode, HUPMM governs pointer masking of this access. Temporarily override the
   // (shared U/VU) user pointer masking mode with it; restored below.
   if constexpr (isRv64())
-    if (privMode_ == PrivilegeMode::User and not virtMode_)
+    if (uPriv())
       pmaskManager_.enablePointerMasking(PmaskManager::Mode(hstatus_.bits_.HUPMM),
                                          PrivilegeMode::User, true);
   URV virtAddr = intRegs_.read(di->op1());
   uint64_t data = 0;
-  auto savedPrivMode = privMode_;
-  auto savedVirtMode = virtMode_;
+  auto savedPrivMode = privilegeMode();
+  auto savedVirtMode = virtMode();
   if (load<LOAD_TYPE>(di, virtAddr, data))
     intRegs_.write(di->op0(), data);
 
+  // Restore the data endianness or, if the access trapped, use that of the new mode.
+  if (hasException_ or enteredDebugMode_)
+    updateBigEndian();
+  else
+    bigEnd_ = prevBigEnd;
   virtMem_.setBigEndianStage1(prevTbe1);     // Restore big endian mode (per stage).
   virtMem_.setBigEndianStage2(prevTbe2);
   virtMem_.setStage1ExecReadable(prevMxr);   // Restore stage1 MXR.
@@ -317,13 +331,13 @@ Hart<URV>::hyperStore(const DecodedInst* di)
       return;
     }
 
-  if (virtMode_)
+  if (virtMode())
     {
       virtualInst(di);    // Must not be in V mode.
       return;
     }
 
-  if (privMode_ == PrivilegeMode::User and not hstatus_.bits_.HU)
+  if (uPriv() and not hstatus_.bits_.HU)
     {
       illegalInst(di);    // Must not be in User mode unless HSTATUS.HU
       return;
@@ -333,25 +347,34 @@ Hart<URV>::hyperStore(const DecodedInst* di)
   bool prevTbe1 = virtMem_.bigEndianStage1();  // Previous translation big endian (per stage).
   bool prevTbe2 = virtMem_.bigEndianStage2();
   bool prevVsSum = virtMem_.vsSum();
+  bool prevBigEnd = bigEnd_;
 
   auto prevPmm = pmaskManager_.getMode(PrivilegeMode::User, true /* twoStage */);
   virtMem_.setBigEndianStage1(hstatus_.bits_.VSBE);
-  virtMem_.setBigEndianStage2(hstatus_.bits_.VSBE);
+  virtMem_.setBigEndianStage2(mstatus_.bits_.SBE);  // G-stage page tables: SBE.
   virtMem_.setVsSum(vsstatus_.bits_.SUM);
+  // The explicit access is made with an effective mode of VS (SPVP=1) or VU (SPVP=0), so its
+  // endianness is hstatus.VSBE or vsstatus.UBE.
+  bigEnd_ = hstatus_.bits_.SPVP ? hstatus_.bits_.VSBE : vsstatus_.bits_.UBE;
 
   // In U-mode, HUPMM governs pointer masking of this access. Temporarily override the
   // (shared U/VU) user pointer masking mode with it; restored below.
   if constexpr (isRv64())
-    if (privMode_ == PrivilegeMode::User and not virtMode_)
+    if (uPriv())
       pmaskManager_.enablePointerMasking(PmaskManager::Mode(hstatus_.bits_.HUPMM),
                                          PrivilegeMode::User, true);
   uint32_t rs1 = di->op1();
   URV virtAddr = intRegs_.read(rs1);
   auto value = STORE_TYPE(intRegs_.read(di->op0()));
-  auto savedPrivMode = privMode_;
-  auto savedVirtMode = virtMode_;
+  auto savedPrivMode = privilegeMode();
+  auto savedVirtMode = virtMode();
   store<STORE_TYPE>(di, virtAddr, value);
 
+  // Restore the data endianness or, if the access trapped, use that of the new mode.
+  if (hasException_ or enteredDebugMode_)
+    updateBigEndian();
+  else
+    bigEnd_ = prevBigEnd;
   virtMem_.setBigEndianStage1(prevTbe1);     // Restore big endian mode (per stage).
   virtMem_.setBigEndianStage2(prevTbe2);
   virtMem_.setVsSum(prevVsSum);

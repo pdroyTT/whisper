@@ -954,6 +954,14 @@
         "misaligned_has_priority": {
             "$ref": "#/definitions/bool_or_bool_string"
         },
+        "misal_on_cacheability_cross": {
+            "$ref": "#/definitions/bool_or_bool_string",
+            "description": "Misaligned exception when an access crosses pages of different cacheability"
+        },
+        "misal_on_nc_line_cross": {
+            "$ref": "#/definitions/bool_or_bool_string",
+            "description": "Misaligned exception when a non-cacheable access crosses a cache line"
+        },
         "nmi_vec": {
             "$ref": "#/definitions/int_or_hex_string",
             "description": "Non-maskable-interrupt pc"
@@ -1329,6 +1337,20 @@
                 "fp_usum_nan_canonicalize": {
                     "type": "array",
                     "description": "Element widths for which vfredusum canonicalizes NaN results.",
+                    "items": {
+                        "$ref": "#/definitions/sew_string"
+                    }
+                },
+                "fp_usum_no_active_elements_passthrough": {
+                    "type": "array",
+                    "description": "Element widths for which vfredusum/vfwredusum with vl > 0 and no active element write vs1[0] to vd[0] unchanged and raise no flags.",
+                    "items": {
+                        "$ref": "#/definitions/sew_string"
+                    }
+                },
+                "fp_usum_256b_chunk_64b_fold": {
+                    "type": "array",
+                    "description": "Element widths for which tree-mode vfredusum/vfwredusum add the elements of the row with 256-bit chunk, 64-bit fold summation order.",
                     "items": {
                         "$ref": "#/definitions/sew_string"
                     }

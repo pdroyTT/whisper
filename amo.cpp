@@ -28,7 +28,8 @@ using namespace WdRiscv;
 
 template <typename URV>
 ExceptionCause
-Hart<URV>::validateAmoAddr(uint64_t& addr, uint64_t& gaddr, unsigned accessSize)
+Hart<URV>::validateAmoAddr(uint64_t& addr, uint64_t& gaddr, uint64_t& faultAddr,
+                           unsigned accessSize)
 {
   using EC = ExceptionCause;
 
@@ -39,15 +40,21 @@ Hart<URV>::validateAmoAddr(uint64_t& addr, uint64_t& gaddr, unsigned accessSize)
 
   uint64_t addr2 = addr;
   uint64_t gaddr2 = gaddr;
-  bool hyper = false, amo = true;
+  bool hyper = false, amo = true, isSc = false;
 
-  auto cause = determineStoreException(addr, addr2, gaddr, gaddr2, accessSize, hyper, amo);
-
-  if (cause == EC::STORE_ADDR_MISAL and misalAtomicCauseAccessFault_) 
-    cause = EC::STORE_ACC_FAULT;
+  auto cause = determineStoreException(addr, addr2, gaddr, gaddr2, accessSize, hyper,
+                                       amo, isSc);
 
   if (cause != ExceptionCause::NONE)
-    return cause;
+    {
+      // An access fault resulting from a misaligned access reports the effective address
+      // (already in faultAddr). Otherwise report the part of the access that faulted.
+      if (cause == EC::STORE_ADDR_MISAL and misalAtomicCauseAccessFault_)
+        cause = EC::STORE_ACC_FAULT;
+      else
+        faultAddr = ldStFaultAddr_;
+      return cause;
+    }
 
   if (injectException_ != EC::NONE and injectExceptionIsLd_)
     return injectException_;
@@ -86,23 +93,30 @@ Hart<URV>::amoLoad([[maybe_unused]] const DecodedInst* di, uint64_t virtAddr,
     return false;
 
   pa = gpa = virtAddr;
-  auto cause = validateAmoAddr(pa, gpa, ldStSize_);
+  uint64_t faultAddr = applyPointerMask(virtAddr, false);
+  auto cause = validateAmoAddr(pa, gpa, faultAddr, ldStSize_);
   ldStPhysAddr1_ = pa;
   ldStPhysAddr2_ = pa;
 
   if (cause == ExceptionCause::NONE)
     {
-      Pma pma = pmaMgr_.accessPma(pa);
-      // Check for non-cacheable pbmt
-      pma = overridePmaWithPbmt(pma, virtMem_.lastEffectivePbmt());
-      if (not pma.hasAttrib(attrib))
+      // IMSIC and APLIC support only naturally aligned 32-bit simple reads and writes (AIA
+      // spec): an AMO to them is reported as an access fault and must not be performed.
+      if (isImsicAddr(pa) or isAplicAddr(pa))
 	cause = ExceptionCause::STORE_ACC_FAULT;
+      else
+        {
+          Pma pma = pmaMgr_.accessPma(pa);
+          // Check for non-cacheable pbmt
+          pma = overridePmaWithPbmt(pma, virtMem_.lastEffectivePbmt());
+          if (not pma.hasAttrib(attrib))
+            cause = ExceptionCause::STORE_ACC_FAULT;
+        }
     }
 
   if (cause != ExceptionCause::NONE)
     {
-      virtAddr = applyPointerMask(virtAddr, false);
-      initiateStoreException(di, cause, virtAddr, gpa);
+      initiateStoreException(di, cause, faultAddr, gpa);
       return false;
     }
 
@@ -159,6 +173,7 @@ Hart<URV>::loadReserve(const DecodedInst* di, uint32_t rd, uint32_t rs1)
   uint64_t addr1 = virtAddr, addr2 = virtAddr;
   uint64_t gaddr1 = virtAddr;
   auto cause = ExceptionCause::NONE;
+  uint64_t faultAddr = applyPointerMask(virtAddr, true);
 
 #ifndef FAST_SLOPPY
   uint64_t gaddr2 = virtAddr;
@@ -166,20 +181,28 @@ Hart<URV>::loadReserve(const DecodedInst* di, uint32_t rd, uint32_t rs1)
   using enum RvExtension;
   auto ext = di->extension();
   bool amo = di->isAmo() or ext == Zalasr;
+  bool isLr = di->isLr();
   bool hyper = false;
-  cause = determineLoadException(addr1, addr2, gaddr1, gaddr2, ldStSize_, hyper, amo);
+  cause = determineLoadException(addr1, addr2, gaddr1, gaddr2, ldStSize_, hyper, amo, isLr);
+  if (cause != ExceptionCause::NONE)
+    faultAddr = ldStFaultAddr_;  // Part of the access that faulted.
 #endif
 
+  // An access fault resulting from a misaligned access reports the effective address.
   if (cause == ExceptionCause::LOAD_ADDR_MISAL and misalAtomicCauseAccessFault_)
-    cause = ExceptionCause::LOAD_ACC_FAULT;
+    {
+      cause = ExceptionCause::LOAD_ACC_FAULT;
+      faultAddr = applyPointerMask(virtAddr, true);
+    }
 
   ldStPhysAddr1_ = addr1;
   ldStPhysAddr2_ = addr2;
 
   bool fail = false;
 
-  // Access must be naturally aligned.
-  if ((addr1 & (ldStSize_ - 1)) != 0)
+  // LR must be naturally aligned. A misaligned load-acquire is allowed within a misaligned
+  // atomicity granule (checked by determineLoadException).
+  if ((addr1 & (ldStSize_ - 1)) != 0 and di->extension() != RvExtension::Zalasr)
     fail = true;
 
   if (cause == ExceptionCause::NONE)
@@ -195,8 +218,7 @@ Hart<URV>::loadReserve(const DecodedInst* di, uint32_t rd, uint32_t rs1)
 
   if (cause != ExceptionCause::NONE)
     {
-      virtAddr = applyPointerMask(virtAddr, true);
-      initiateLoadException(di, cause, virtAddr, gaddr1);
+      initiateLoadException(di, cause, faultAddr, gaddr1);
       return false;
     }
 
@@ -304,7 +326,11 @@ Hart<URV>::storeCondRel(const DecodedInst* di, URV virtAddr, STORE_TYPE storeVal
   misalignedLdSt_ = misal;
 
   using EC = ExceptionCause;
-  if (misal and misalHasPriority_)
+  bool isStRel = di->extension() == RvExtension::Zalasr;
+
+  // SC must be naturally aligned. A misaligned store-release is allowed within a misaligned
+  // atomicity granule (checked by determineStoreException).
+  if (misal and misalHasPriority_ and not isStRel)
     {
       auto cause = misalAtomicCauseAccessFault_ ? EC::STORE_ACC_FAULT : EC::STORE_ADDR_MISAL;
       initiateStoreException(di, cause, pmva, virtAddr);
@@ -315,7 +341,16 @@ Hart<URV>::storeCondRel(const DecodedInst* di, URV virtAddr, STORE_TYPE storeVal
   uint64_t gaddr1 = virtAddr, gaddr2 = virtAddr;
   bool hyper = false;
   bool amo = di->extension() == RvExtension::Zalasr;
-  auto cause = determineStoreException(addr1, addr2, gaddr1, gaddr2, ldStSize_, hyper, amo);
+  auto cause = determineStoreException(addr1, addr2, gaddr1, gaddr2, ldStSize_, hyper,
+                                       amo, di->isSc());
+  uint64_t faultAddr = cause == EC::NONE ? pmva : ldStFaultAddr_;  // Part that faulted.
+
+  if (cause == EC::STORE_ADDR_MISAL and misalAtomicCauseAccessFault_)
+    {
+      // An access fault resulting from a misaligned access reports the effective address.
+      cause = EC::STORE_ACC_FAULT;
+      faultAddr = pmva;
+    }
 
   // Store conditionals may also take exception
   if (injectException_ != EC::NONE and injectExceptionIsLd_)
@@ -324,12 +359,12 @@ Hart<URV>::storeCondRel(const DecodedInst* di, URV virtAddr, STORE_TYPE storeVal
   ldStPhysAddr1_ = addr1;
   ldStPhysAddr2_ = addr2;
 
+  Pma pma = pmaMgr_.accessPma(addr1);
+  pma = overridePmaWithPbmt(pma, virtMem_.lastEffectivePbmt());
+
   // Currently no addiional PMA requirements for for store-release.
-  bool isStRel = di->extension() == RvExtension::Zalasr;
   if (cause == EC::NONE and not isStRel)
     {
-      Pma pma = pmaMgr_.accessPma(addr1);
-      pma = overridePmaWithPbmt(pma, virtMem_.lastEffectivePbmt());
       if (not pma.isRsrv())
         cause = EC::STORE_ACC_FAULT;
     }
@@ -337,7 +372,7 @@ Hart<URV>::storeCondRel(const DecodedInst* di, URV virtAddr, STORE_TYPE storeVal
   if (breakpOrEnterDebugTripped())
     return false;
 
-  if (cause == EC::NONE and misal)
+  if (cause == EC::NONE and misal and not isStRel)
     cause = misalAtomicCauseAccessFault_ ? EC::STORE_ACC_FAULT : EC::STORE_ADDR_MISAL;
 
   // Special case for injected exception on non-load instruction.
@@ -346,12 +381,22 @@ Hart<URV>::storeCondRel(const DecodedInst* di, URV virtAddr, STORE_TYPE storeVal
 
   if (cause != EC::NONE)
     {
-      initiateStoreException(di, cause, pmva, gaddr1);
+      initiateStoreException(di, cause, faultAddr, gaddr1);
       return false;
     }
 
-  if (not isStRel and not hasLr(addr1, ldStSize_))
-    return false;   // Store conditional must have a reservation.
+  if (not isStRel)    // If store-conditional
+    {
+      bool lrOk = hasLr(addr1, ldStSize_);
+
+      // In MCM and non-cacheable memory, hart must have reservation at time of
+      // merge-buffer bypass.  If there is no bypass, then no reservation.
+      if (mcm_ and not pma.isCacheable())
+        lrOk = mcm_->hasBypassLr(*this, execCount_, addr1, ldStSize_);
+
+      if (not lrOk)
+        return false;   // Store conditional must have a reservation.
+    }
 
   ldStData_ = storeVal;
   ldStWrite_ = true;
@@ -1177,8 +1222,11 @@ Hart<uint32_t>::execAmocas_d(const DecodedInst* di)
   if (not amoLoad<int64_t>(di, addr, attrib, pa, gpa, temp))
     return;
 
-  uint32_t temp0 = temp;
-  uint32_t temp1 = temp >> 32;
+  // Register pairs map to memory by address, as for the store below: rd and rs2 go with
+  // the word at rs1, rd+1 and rs2+1 with the word at rs1+4. With big-endian data the word
+  // at rs1 is the upper half of the doubleword read by amoLoad.
+  uint32_t temp0 = bigEnd_ ? temp >> 32 : temp;
+  uint32_t temp1 = bigEnd_ ? temp : temp >> 32;
 
   uint32_t rs2Val0 = intRegs_.read(rs2);
   uint32_t rs2Val1 = intRegs_.read(rs2 + 1);
@@ -1192,6 +1240,9 @@ Hart<uint32_t>::execAmocas_d(const DecodedInst* di)
   bool storeOk = true;
   if (temp0 == rdVal0 and temp1 == rdVal1)
     {
+      // The pair is one atomic access: a trigger must fire before either half is written.
+      if (pairStoreTriggerTripped<uint32_t>(di, addr, rs2Val0, rs2Val1))
+        return;
       storeOk = store<uint32_t>(di, addr, rs2Val0, false);
       storeOk = storeOk and store<uint32_t>(di, addr + 4, rs2Val1, false);
     }
@@ -1312,7 +1363,8 @@ Hart<uint64_t>::execAmocas_q(const DecodedInst* di)
   else
     {
       pa = gpa = vaddr;
-      auto cause = validateAmoAddr(pa, gpa, ldStSize_);
+      uint64_t faultAddr = pmva;
+      auto cause = validateAmoAddr(pa, gpa, faultAddr, ldStSize_);
       ldStPhysAddr1_ = pa;
       ldStPhysAddr2_ = pa;
 
@@ -1327,8 +1379,7 @@ Hart<uint64_t>::execAmocas_q(const DecodedInst* di)
 
       if (cause != ExceptionCause::NONE)
         {
-          vaddr = applyPointerMask(vaddr, false);
-          initiateStoreException(di, cause, vaddr, gpa);
+          initiateStoreException(di, cause, faultAddr, gpa);
           loadOk = false;
         }
       else
@@ -1388,6 +1439,9 @@ Hart<uint64_t>::execAmocas_q(const DecodedInst* di)
   bool storeOk = true;
   if (lval0 == rdVal0 and lval1 == rdVal1)
     {
+      // The pair is one atomic access: a trigger must fire before either half is written.
+      if (pairStoreTriggerTripped<uint64_t>(di, vaddr, rs2Val0, rs2Val1))
+        return;
       bool ok0 = store<uint64_t>(di, vaddr, rs2Val0, false);
       bool ok1 = store<uint64_t>(di, vaddr + 8, rs2Val1, false);
       assert(ok0 == ok1);

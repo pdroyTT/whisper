@@ -337,6 +337,8 @@ namespace WdRiscv
       HPMCOUNTER30 = 0xc1e,
       HPMCOUNTER31 = 0xc1f,
 
+      MTYPE = 0xc23,   // Matrix type.
+
       CYCLEH = 0xc80,
       TIMEH = 0xc81,
       INSTRETH = 0xc82,
@@ -795,6 +797,20 @@ namespace WdRiscv
     void definePrivilegeMode(PrivilegeMode mode)
     { privMode_ = mode; }
 
+    /// Mark this CSR as mapping to the given CSR when accessed in virtual mode (V=1).
+    /// This is used for custom CSRs whose virtual counterpart is defined in the
+    /// configuration file.
+    void setVirtualCounterpart(CsrNumber target)
+    {
+      mapsToVirtual_ = true;
+      virtNum_ = target;
+    }
+
+    /// Return the number of the CSR to which this CSR maps in virtual mode. Only
+    /// meaningful if mapsToVirtual() is true.
+    CsrNumber virtualCounterpart() const
+    { return virtNum_; }
+
   protected:
 
     friend class CsRegs<URV>;
@@ -876,8 +892,14 @@ namespace WdRiscv
     void setHypervisor(bool flag)
     { hyper_ = flag; }
 
+    /// Mark this CSR as mapping to another CSR when accessed in virtual mode (V=1). The
+    /// target CSR is the one whose number is 0x100 more than that of this CSR (standard
+    /// S to VS mapping, e.g. SEPC to VSEPC).
     void setMapsToVirtual(bool flag)
-    { mapsToVirtual_ = flag; }
+    {
+      mapsToVirtual_ = flag;
+      virtNum_ = CsrNumber(unsigned(number_) + 0x100);
+    }
 
     bool isDefined() const
     { return defined_; }
@@ -978,6 +1000,7 @@ namespace WdRiscv
     bool userEnabled_ = false;   // True if marked as existing by user in config file.
     bool hyper_ = false;         // True if hypervisor CSR.
     bool mapsToVirtual_ = false; // True if CSR maps to a virtual supervisor CSR.
+    CsrNumber virtNum_{};        // CSR mapped to in virtual mode if mapsToVirtual_.
     bool defined_ = false;
     bool debug_ = false;         // True if this is a debug-mode register.
     bool aia_ = false;           // True if this an AIA CSR.
@@ -1126,12 +1149,30 @@ namespace WdRiscv
     /// section 2.2 of the privileged spec version 20241017).
     bool isCustomCsr(CsrNumber num) const;
 
-    /// Return the effective MIP value: MVIP and external sei-pin ored into
-    /// internal value of MIP.
+    /// Return the effective MIP value: MVIP, the external sei-pin and the interrupt
+    /// generator's pending bits ored into internal value of MIP.
     URV effectiveMip() const
     {
       URV mip = overrideWithSeiPinAndMvip(peekMipRaw());
-      return mip;
+      return mip | intGenMip();
+    }
+
+    /// Set the MIP bits (MEIP, SEIP, MSIP, SSIP) driven by the interrupt generator.
+    void setIntGenPins(URV pins)
+    { intGenPins_ = pins; }
+
+    /// Return the MIP bits driven by the interrupt generator.
+    URV intGenPins() const
+    { return intGenPins_; }
+
+    /// Return the MIP bits driven by the interrupt generator that read as set: SEIP and
+    /// SSIP only with supervisor mode.
+    URV intGenMip() const
+    {
+      if (superEnabled_)
+        return intGenPins_;
+      return intGenPins_ & ~((URV(1) << URV(InterruptCause::S_EXTERNAL)) |
+                             (URV(1) << URV(InterruptCause::S_SOFTWARE)));
     }
 
     /// Return the effective SIP value: take aliasing to MVIP into consideration
@@ -1186,10 +1227,28 @@ namespace WdRiscv
     /// SISELECT/VSISELECT also CTR (see isCtrSelect) and Smcdeleg.
     bool isImsicSelectStrict(CsrNumber iselect, URV sel) const;
 
+    /// Return true if sel is in the range 0x30-0x3F of the machine-level iprio array.
+    static bool isIprioArraySelect(URV sel)
+    { return sel >= 0x30 and sel <= 0x3f; }
+
+    /// Return the value of MISELECT.
+    URV peekMiselect() const
+    { return peek(CsrNumber::MISELECT); }
+
     /// Return true if the given SISELECT/VSISELECT value names a CTR logical entry
     /// (0x200-0x2FF) and Smctr or Ssctr is enabled. Such selects are owned by CTR and
     /// must never be treated as IMSIC (or ACLIC) selects, with or without an IMSIC.
     bool isCtrSelect(URV sel) const;
+
+    /// Return true if the given SISELECT value is in the Smcdeleg range (0x40-0x5F) and
+    /// Smcdeleg is enabled. Such selects are owned by Smcdeleg: sireg* access counter
+    /// state, never the IMSIC (or ACLIC), with or without an IMSIC.
+    bool isCounterDelegSelect(URV sel) const;
+
+    /// Return the CSR that the given sireg* CSR reaches at the given SISELECT value through
+    /// Smcdeleg (MINSTRET for SIREG at 0x42, MHPMEVENT3 for SIREG2 at 0x43), or the given
+    /// CSR if it reaches none.
+    CsrNumber counterDelegTarget(CsrNumber num, URV sel) const;
 
     /// Return true if the given xISELECT value is in the range of values associated with
     /// PMA setting ix to the index of the selected register (0 for PMACFG0, 1 for
@@ -1692,6 +1751,18 @@ namespace WdRiscv
     void setSeiPin(bool flag)
     { seiPin_ = flag; }
 
+    /// Set/clear the supervisor external interrupt signal of an APLIC domain in direct
+    /// delivery mode. Like the pin, it is ORed into the read value of MIP.SEIP.
+    void setAplicSei(bool flag)
+    { aplicSei_ = flag; }
+
+    /// Set/clear the machine external interrupt signal of an APLIC domain in direct
+    /// delivery mode. It is ORed into the read value of MIP.MEIP (aia IMSIC.adoc: when
+    /// eidelivery is 0x40000000 the APLIC supplies the interrupts pending at this level)
+    /// and is kept apart from the bit that the IMSIC drives.
+    void setAplicMei(bool flag)
+    { aplicMei_ = flag; }
+
     /// Return true if given number corresponds to an implemented CSR.
     bool isImplemented(CsrNumber num) const
     {
@@ -1703,10 +1774,6 @@ namespace WdRiscv
     /// a write/poke to MCOUNTEREN/SCOUNTEREN/HCOUNTEREN.
     /// Also update read/write masks of SCOUNTINHIBIT.
     void updateCounterPrivilege();
-
-    /// Update the virtual interrupt register control. This is called
-    /// after a write/poke to HVICTL.
-    void updateVirtInterruptCtl();
 
     /// Update MVIP aliasing bits. This is called after a write/poke to
     /// MIP. Returns true if successful.
@@ -1737,8 +1804,11 @@ namespace WdRiscv
     bool pokeTrigger(CsrNumber number, URV value);
 
     // Read the *topi register. vstopi applies the hvictl priority determination. Set hvi
-    // if the vstopi interrupt is injected through hvictl.
-    bool readTopi(CsrNumber number, URV& value, bool virtMode, bool& hvi) const;
+    // if the vstopi interrupt is injected through hvictl. Bits set in vsDeferred (MIP bit
+    // positions) are removed from the vstopi candidates, so the result is the top
+    // interrupt among those the test-bench has not deferred.
+    bool readTopi(CsrNumber number, URV& value, bool virtMode, bool& hvi,
+                  URV vsDeferred = 0) const;
 
     // Read mtopsi/stopsi (Smidctrl): top signed-interrupt-id + 9-bit IPRIO.
     // Arbitrates between top external (ACLIC) and top major (mip&mie).  SIID
@@ -1784,12 +1854,15 @@ namespace WdRiscv
 	}
     }
 
-    /// The value of SEIP is solely the value of the pin.
+    /// SEIP is the software-writable bit ORed with the pin and the APLIC signal.
     URV overrideWithSeiPin(URV ip) const
     {
+      // The APLIC supplies MEIP only while the M file's eidelivery is 0x40000000.
+      if (aplicMei_ and (not imsic_ or imsic_->machineDelivery() == 0x40000000))
+        ip |= URV(1) << URV(InterruptCause::M_EXTERNAL);
       if (not superEnabled_)
         return ip;
-      return ip |= seiPin_ << URV(InterruptCause::S_EXTERNAL);
+      return ip |= URV(seiPin_ or aplicSei_) << URV(InterruptCause::S_EXTERNAL);
     }
 
     /// MIP is OR-ed with MVIP when MVIEN does not exist or is set to zero.
@@ -2095,6 +2168,10 @@ namespace WdRiscv
     /// Called whenever MVIEN or MIDELEG change to make HIDELEG read-only-zero where
     /// bot MVIEN and MIDELEG are zero.
     void updateHidelegMasks();
+
+    /// Make MHPMEVENT.VSINH/VUINH (MHPMEVENTH in RV32) read-only zero when the
+    /// hypervisor is disabled, and restore their masks when it is re-enabled.
+    void updateMhpmeventHyperInhMasks(bool flag);
 
     /// Adjust the value of TIME/TIMEH by adding the time delta in
     /// virtual mode.
@@ -2662,6 +2739,24 @@ namespace WdRiscv
     /// contorl of the underlying counter.
     void updateCounterControl(CsrNumber number);
 
+    /// Called after an MHPMEVENT CSR is written to update the control of the
+    /// underlying counter and SCOUNTOVF.
+    void mhpmeventWritten(CsrNumber number);
+
+    /// Helpers to the readSireg* and writeSireg* methods for an SISELECT value sel
+    /// owned by Smcdeleg (see isCounterDelegSelect). Return false if the access
+    /// raises an illegal-instruction exception.
+    bool readCounterDeleg(CsrNumber num, URV sel, URV& value) const;
+    bool writeCounterDeleg(CsrNumber num, URV sel, URV value, bool recordWr);
+
+    /// Set target to counterDelegTarget(num, sel) and return true if an access to
+    /// it through Smcdeleg is legal.
+    bool counterDelegAccess(CsrNumber num, URV sel, CsrNumber& target) const;
+
+    /// Return the mask of the MINH bit of the given counter-state CSR if that bit is
+    /// read-only zero through Smcdeleg, or 0.
+    URV counterDelegMinhMask(CsrNumber target) const;
+
     /// Turn on/off virtual mode. When virtual mode is on read/write to
     /// supervisor CSRs get redirected to virtual supervisor CSRs and read/write
     /// of virtual supervisor CSRs become illegal.
@@ -3204,6 +3299,15 @@ namespace WdRiscv
 
     bool rv32_ = sizeof(URV) == 4;  // True if in RV32 (false if in RV64).
 
+    // Number of programmable event selectors: MHPMEVENT3 to MHPMEVENT31.
+    static constexpr unsigned mhpmeventCount_ = 29;
+
+    // VSINH/VUINH bits removed from the MHPMEVENT (MHPMEVENTH in RV32) write/poke/read
+    // masks while the hypervisor is disabled; the stored field values are retained.
+    std::array<URV, mhpmeventCount_> mhpmeventHyperInhWriteMask_{};
+    std::array<URV, mhpmeventCount_> mhpmeventHyperInhPokeMask_{};
+    std::array<URV, mhpmeventCount_> mhpmeventHyperInhReadMask_{};
+
     bool hasPerfEventSet_ = false;  // True if perf events defiend in perfEventSet_.
 
     bool mdseacLocked_ = false;   // Once written, MDSEAC persists until MDEAU is written.
@@ -3213,6 +3317,7 @@ namespace WdRiscv
     bool hyperEnabled_ = false;   // Hypervisor
     bool sstcEnabled_ = false;    // Supervisor time compare
     bool cofEnabled_ = false;     // Counter overflow
+
     bool stateenOn_ = false;      // Mstateen extension.
     bool sdtrigOn_ = false;       // Stdtrig (debug triggers) extension.
     bool mscontextOn_ = false;    // mscontext alias of scontext (debug spec 5.7.10).
@@ -3261,6 +3366,9 @@ namespace WdRiscv
     bool debugMode_ = false;      // True if in debug mode.
     bool virtMode_ = false;       // True if hart virtual (V) mode is on.
     bool seiPin_ = false;         // Value of software external interrupt pin.
+    bool aplicSei_ = false;       // Supervisor external interrupt signal from the APLIC.
+    bool aplicMei_ = false;       // Machine external interrupt signal from the APLIC.
+    URV intGenPins_ = 0;          // MIP bits driven by the interrupt generator.
 
     bool nopIregOnOobIselect_ = false;  // Trap on unimplemented *iselect (spec recommended).
     std::function<uint64_t()> seedKeySource_;  // Seeds each SEED read; empty: host entropy.

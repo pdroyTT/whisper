@@ -509,6 +509,16 @@ namespace WdRiscv
     void configVectorFpUnorderedSumCanonical(ElementWidth ew, bool flag)
     { fpUnorderedSumCanonical_.at(uint32_t(ew)) = flag; }
 
+    /// If flag is true, an unordered fp sum (vfredusum/vfwredusum) with vl > 0
+    /// and no active element returns vs1[0] unchanged and raises no flags.
+    void configVectorFpUnorderedSumNoActivePassthrough(ElementWidth ew, bool flag)
+    { fpUnorderedSumNoActivePassthrough_.at(uint32_t(ew)) = flag; }
+
+    /// If flag is true, tree-mode unordered fp sums (vfredusum/vfwredusum) add
+    /// the elements of the row with 64-bit chunk folding.
+    void configVectorFpUnorderedSum256bChunk64bFold(ElementWidth ew, bool flag)
+    { fpUnorderedSum256bChunk64bFold_.at(uint32_t(ew)) = flag; }
+
     /// Configure the RVBNA partition size (n) for the given SEW. A value of 0 (the
     /// default) means "unset", which dotProdPartitionSize() below interprets as exactly
     /// one partition (n = vlmax).
@@ -695,6 +705,14 @@ namespace WdRiscv
     /// Return true if agnostic override is on (see configAgnosticOverrideForOverlap.
     bool agnosticOverride() const
     { return agnOverride_; }
+
+    /// Return ELEN, the maximum supported element size in bits.
+    unsigned elen() const
+    { return maxBytesPerElem_ * 8; }
+
+    /// Return the maximum supported element size in bytes (this is ELEN/8).
+    unsigned maxBytesPerElem() const
+    { return maxBytesPerElem_; }
 
     /// Scoped override of the tail/mask agnostic policy: If force is true, make the
     /// policy tail-agnostic and mask-agnostic for the lifetime of this object. The
@@ -973,11 +991,11 @@ namespace WdRiscv
 
     void reset();
 
-    /// Return currently configure element count (cached valye of VL).
+    /// Return currently configure element count (cached value of VL).
     uint32_t elemCount() const
     { return elems_; }
 
-    /// Set currently configure element count (cached valye of VL).
+    /// Set currently configure element count (cached value of VL).
     void elemCount(uint32_t n)
     { elems_ = n; }
 
@@ -1050,6 +1068,8 @@ namespace WdRiscv
 
     std::vector<bool> fpUnorderedSumTreeRed_; // True if unordered fp reduction should use a reduction tree computation
     std::vector<bool> fpUnorderedSumCanonical_; // True if unordered fp reduction should apply NaN canonicalization.
+    std::vector<bool> fpUnorderedSumNoActivePassthrough_; // True if unordered fp reduction with no active element should return vs1[0] with no flags.
+    std::vector<bool> fpUnorderedSum256bChunk64bFold_; // True if tree-mode unordered fp reduction should use 64-bit chunk folding.
     std::vector<unsigned> dotProdPartitionSize_;   // RVBNA partition size (n) per SEW; 0 == unset (1 partition).
     std::vector<DotProdPartitionScheme> dotProdPartitionScheme_;  // RVBNA partition scheme per SEW.
     bool partialSegLoad_ = false;

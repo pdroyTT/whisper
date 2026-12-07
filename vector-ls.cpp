@@ -171,13 +171,16 @@ Hart<URV>::vectorLoad(const DecodedInst* di, ElementWidth eew, bool faultFirst)
       uint64_t gpa1 = addr, gpa2 = addr;
 
 #ifndef FAST_SLOPPY
-      bool hyper = false, amo = false;
-      cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, hyper, amo, ix);
+      bool hyper = false, amo = false, lr = false;
+      cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, hyper, amo,
+                                     lr, ix);
 
       if (hasTrig)
         {
           uint64_t pmva = applyPointerMask(addr, isLd);
-          if (ldStAddrTriggerHit(pmva, elemSize, timing, isLd))
+          // Only triggers with action 0 or 1 end the instruction.
+          ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
+          if (breakpOrEnterDebugTripped())
             {
               ldStInfo.removeLastElem();
               markVsDirty();
@@ -187,7 +190,8 @@ Hart<URV>::vectorLoad(const DecodedInst* di, ElementWidth eew, bool faultFirst)
         }
 #else
       if (faultFirst)
-	cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false, false, ix);
+	cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/,
+                                       false /*amo*/, false /*lr*/, ix);
 #endif
 
       if (cause == ExceptionCause::NONE)
@@ -384,7 +388,8 @@ Hart<URV>::vectorStore(const DecodedInst* di, ElementWidth eew)
       uint64_t pa1 = addr, pa2 = addr; // Physical addresses or faulting virtual addresses.
       uint64_t gpa1 = addr, gpa2 = addr;
 
-      auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/);
+      auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/,
+                                           false /*amo*/, false /*sc*/, ix);
 
       if (hasTrig)
         {
@@ -622,13 +627,15 @@ Hart<URV>::vectorLoadWholeReg(const DecodedInst* di, ElementWidth eew)
 
 #ifndef FAST_SLOPPY
       uint64_t gpa2 = addr;
-      cause = determineLoadException(pa1, pa2, gpa1, gpa2, sizeof(ELEM_TYPE), false,
-                                     false, ix);
+      cause = determineLoadException(pa1, pa2, gpa1, gpa2, sizeof(ELEM_TYPE),
+                                     false /*hyper*/, false /*amo*/, false /*lr*/, ix);
 
       if (hasTrig)
 	{
           uint64_t pmva = applyPointerMask(addr, isLd);
-          if (ldStAddrTriggerHit(pmva, elemBytes, timing, isLd))
+          // Only triggers with action 0 or 1 end the instruction.
+          ldStAddrTriggerHit(pmva, elemBytes, timing, isLd);
+          if (breakpOrEnterDebugTripped())
             {
               markVsDirty();
               csRegs_.write(CsrNumber::VSTART, PrivilegeMode::Machine, ix);
@@ -644,8 +651,9 @@ Hart<URV>::vectorLoadWholeReg(const DecodedInst* di, ElementWidth eew)
           if (not readForLoad<ELEM_TYPE>(di, addr, pa1, pa2, data, ix))
             {
               // readForLoad returns false when a load-data trigger trips on this element.
+              // The element is added to ldStInfo only after it is loaded (below), so
+              // there is nothing to remove.
               assert(breakpOrEnterDebugTripped());
-              ldStInfo.removeLastElem();
               markVsDirty();
               csRegs_.write(CsrNumber::VSTART, PrivilegeMode::Machine, ix);
               return false;
@@ -805,7 +813,8 @@ Hart<URV>::vectorStoreWholeReg(const DecodedInst* di)
 
       uint64_t pa1 = addr, pa2 = addr; // Physical addresses or faulting virtual addresses.
       uint64_t gpa1 = addr, gpa2 = addr;
-      auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemBytes, false /*hyper*/);
+      auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemBytes, false /*hyper*/,
+                                           false /*amo*/, false /*sc*/, ix);
 
       if (hasTrig)
         {
@@ -1010,12 +1019,15 @@ Hart<URV>::vectorLoadStrided(const DecodedInst* di, ElementWidth eew)
 
 #ifndef FAST_SLOPPY
       uint64_t gpa2 = addr;
-      cause = determineLoadException(pa1, pa2, gpa1, gpa2, sizeof(elem), false, false, ix);
+      cause = determineLoadException(pa1, pa2, gpa1, gpa2, sizeof(elem), false /*hyper*/,
+                                     false /*amo*/, false /*lr*/, ix);
 
       if (hasTrig)
 	{
           uint64_t pmva = applyPointerMask(addr, isLd);
-          if (ldStAddrTriggerHit(pmva, elemSize, timing, isLd))
+          // Only triggers with action 0 or 1 end the instruction.
+          ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
+          if (breakpOrEnterDebugTripped())
             {
               ldStInfo.removeLastElem();
               markVsDirty();
@@ -1183,7 +1195,8 @@ Hart<URV>::vectorStoreStrided(const DecodedInst* di, ElementWidth eew)
       uint64_t pa1 = addr, pa2 = addr; // Physical addresses or faulting virtual addresses.
       uint64_t gpa1 = addr, gpa2 = addr;
 
-      auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/);
+      auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/,
+                                           false /*amo*/, false /*sc*/, ix);
 
       if (hasTrig)
         {
@@ -1366,12 +1379,15 @@ Hart<URV>::vectorLoadIndexed(const DecodedInst* di, ElementWidth offsetEew)
 
 #ifndef FAST_SLOPPY
       uint64_t gpa2 = vaddr;
-      cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false, false, ix);
+      cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/,
+                                     false /*amo*/, false /*lr*/, ix);
 
       if (hasTrig)
         {
           uint64_t pmva = applyPointerMask(vaddr, isLd);
-          if (ldStAddrTriggerHit(pmva, elemSize, timing, isLd))
+          // Only triggers with action 0 or 1 end the instruction.
+          ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
+          if (breakpOrEnterDebugTripped())
             {
               ldStInfo.removeLastElem();
               markVsDirty();
@@ -1656,7 +1672,8 @@ Hart<URV>::vectorStoreIndexed(const DecodedInst* di, ElementWidth offsetEew)
       uint64_t pa1 = vaddr, pa2 = vaddr; // Physical addresses or faulting virtual addresses.
       uint64_t gpa1 = vaddr, gpa2 = vaddr;
 
-      auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/);
+      auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/,
+                                           false /*amo*/, false /*sc*/, ix);
 
       if (elemSize == 1)
 	{
@@ -2016,13 +2033,15 @@ Hart<URV>::vectorLoadSeg(const DecodedInst* di, ElementWidth eew,
 #ifndef FAST_SLOPPY
 	  uint64_t gpa2 = faddr;
           bool moreFields = field + 1 < fieldCount;
-          cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false, false, ix,
-                                         moreFields);
+          cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/,
+                                         false /*amo*/, false /*lr*/, ix, moreFields);
 
 	  if (hasTrig)
             {
               uint64_t pmva = applyPointerMask(faddr, isLd);
-              if (ldStAddrTriggerHit(pmva, elemSize, timing, isLd))
+              // Only triggers with action 0 or 1 end the instruction.
+              ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
+              if (breakpOrEnterDebugTripped())
                 {
                   ldStInfo.removeLastElem();
                   if (not vecRegs_.partialSegLoad_)
@@ -2249,6 +2268,7 @@ Hart<URV>::vectorStoreSeg(const DecodedInst* di, ElementWidth eew,
   for (unsigned ix = start; ix < elemCount; ++ix, addr += stride)
     {
       uint64_t faddr = addr;   // Field address
+      size_t firstField = ldStInfo.elems_.size();  // Index of this segment's first field.
 
       for (unsigned field = 0; field < fieldCount; ++field, faddr += elemSize)
 	{
@@ -2264,7 +2284,9 @@ Hart<URV>::vectorStoreSeg(const DecodedInst* di, ElementWidth eew,
 	  ELEM_TYPE val = 0;
 	  vecRegs_.read(dvg, ix, groupX8, val);
 
-          auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/);
+          bool moreFields = field + 1 < fieldCount;
+          auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/,
+                                               false /*amo*/, false /*sc*/, ix, moreFields);
 
           if (hasTrig)
             {
@@ -2294,12 +2316,13 @@ Hart<URV>::vectorStoreSeg(const DecodedInst* di, ElementWidth eew,
             }
         }
 
-      // If we get here, no exception was encoutered, update all the fields if not in
-      // partial-update.
+      // If we get here, no exception was encoutered, update all the fields of this
+      // segment if not in partial-update.
       if (not vecRegs_.partialSegStore_)
         {
-          for (const auto& elem : ldStInfo.elems_)
+          for (size_t i = firstField; i < ldStInfo.elems_.size(); ++i)
             {
+              const auto& elem = ldStInfo.elems_.at(i);
               if (elem.skip_)
                 continue;
 
@@ -2648,13 +2671,15 @@ Hart<URV>::vectorLoadSegIndexed(const DecodedInst* di, ElementWidth offsetEew,
 #ifndef FAST_SLOPPY
           uint64_t gpa2 = faddr;
           bool moreFields = field + 1 < fieldCount;
-          cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false, false, ix,
-                                         moreFields);
+          cause = determineLoadException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/,
+                                         false /*amo*/, false /*lr*/, ix, moreFields);
 
           if (hasTrig)
             {
               uint64_t pmva = applyPointerMask(faddr, isLd);
-              if (ldStAddrTriggerHit(pmva, elemSize, timing, isLd))
+              // Only triggers with action 0 or 1 end the instruction.
+              ldStAddrTriggerHit(pmva, elemSize, timing, isLd);
+              if (breakpOrEnterDebugTripped())
                 {
                   ldStInfo.removeLastElem();
                   if (not vecRegs_.partialSegLoad_)
@@ -2848,6 +2873,7 @@ Hart<URV>::vectorStoreSegIndexed(const DecodedInst* di, ElementWidth offsetEew,
     {
       uint64_t offset = vecRegs_.readIndexReg(vi, ix, offsetEew, offsetGroupX8);
       uint64_t faddr = addr + offset;
+      size_t firstField = ldStInfo.elems_.size();  // Index of this segment's first field.
 
       for (unsigned field = 0; field < fieldCount; ++field, faddr += elemSize)
         {
@@ -2863,7 +2889,9 @@ Hart<URV>::vectorStoreSegIndexed(const DecodedInst* di, ElementWidth offsetEew,
           ELEM_TYPE val = 0;
           vecRegs_.read(dvg, ix, groupX8, val);
 
-          auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/);
+          bool moreFields = field + 1 < fieldCount;
+          auto cause = determineStoreException(pa1, pa2, gpa1, gpa2, elemSize, false /*hyper*/,
+                                               false /*amo*/, false /*sc*/, ix, moreFields);
 
           if (hasTrig)
             {
@@ -2893,12 +2921,13 @@ Hart<URV>::vectorStoreSegIndexed(const DecodedInst* di, ElementWidth offsetEew,
             }
         }
 
-      // If we get here, no exception was encoutered, update all the fields if not in
-      // partial-update.
+      // If we get here, no exception was encoutered, update all the fields of this
+      // segment if not in partial-update.
       if (not vecRegs_.partialSegStore_)
         {
-          for (const auto& elem : ldStInfo.elems_)
+          for (size_t i = firstField; i < ldStInfo.elems_.size(); ++i)
             {
+              const auto& elem = ldStInfo.elems_.at(i);
               if (elem.skip_)
                 continue;
 

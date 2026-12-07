@@ -43,6 +43,7 @@ namespace WdRiscv
     bool dirty_ = false;
     uint8_t level_ = 0;      // Level of corresponding PTE in address translation walk.
     uint8_t pbmt_ = 0;
+    SvMode mode_ = SvMode::Bare;  // Translation mode in effect when entry was made.
   };
 
 
@@ -118,7 +119,7 @@ namespace WdRiscv
     void printTlb(std::ostream& ost) const;
 
     /// Print TLB entry
-    void printEntry(std::ostream& ost, const TlbEntry& te) const;
+    static void printEntry(std::ostream& ost, const TlbEntry& te);
 
     /// Return as a string the page/megapage size corresponding to given translation mode
     /// and page table entry level. The level starts at 0 (0 corresponds to a leaf 4k-page)
@@ -215,8 +216,8 @@ namespace WdRiscv
 
       for (auto& entry : entries_)
         {
-          auto size = sizeIn4kBytes(mode_, entry.level_);
-          auto pageNum = alignPageNumBySize(mode_, entry.virtPageNum_, entry.level_);
+          auto size = sizeIn4kBytes(entry.mode_, entry.level_);
+          auto pageNum = alignPageNumBySize(entry.mode_, entry.virtPageNum_, entry.level_);
 
           if (entry.wid_ == wid and pageNum <= vpn and
               vpn < pageNum + size)
@@ -253,8 +254,8 @@ namespace WdRiscv
       uint64_t vpnOfMax = 0;
       for (auto& entry : entries_)
         {
-          auto size = sizeIn4kBytes(mode_, entry.level_);
-          auto pageNum = alignPageNumBySize(mode_, entry.virtPageNum_, entry.level_);
+          auto size = sizeIn4kBytes(entry.mode_, entry.level_);
+          auto pageNum = alignPageNumBySize(entry.mode_, entry.virtPageNum_, entry.level_);
 
           if (pageNum <= vpn and vpn < pageNum + size and
               entry.asid_ == asid and entry.wid_ == wid and not entry.global_)
@@ -292,8 +293,8 @@ namespace WdRiscv
       uint64_t vpnOfMax = 0;
       for (auto& entry : entries_)
         {
-          auto size = sizeIn4kBytes(mode_, entry.level_);
-          auto pageNum = alignPageNumBySize(mode_, entry.virtPageNum_, entry.level_);
+          auto size = sizeIn4kBytes(entry.mode_, entry.level_);
+          auto pageNum = alignPageNumBySize(entry.mode_, entry.virtPageNum_, entry.level_);
 
           if (pageNum <= vpn and vpn < pageNum + size and
               entry.vmid_ == vmid and entry.wid_ == wid)
@@ -332,8 +333,8 @@ namespace WdRiscv
       uint64_t vpnOfMax = 0;
       for (auto& entry : entries_)
         {
-          auto size = sizeIn4kBytes(mode_, entry.level_);
-          auto pageNum = alignPageNumBySize(mode_, entry.virtPageNum_, entry.level_);
+          auto size = sizeIn4kBytes(entry.mode_, entry.level_);
+          auto pageNum = alignPageNumBySize(entry.mode_, entry.virtPageNum_, entry.level_);
 
           if (pageNum <= vpn and vpn < pageNum + size and
               entry.vmid_ == vmid and entry.asid_ == asid and entry.wid_ == wid and

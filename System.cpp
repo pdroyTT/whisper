@@ -606,6 +606,25 @@ System<URV>::saveSnapshot(const std::string& dir)
   if (not saveTime(timePath.string(), time_))
     return false;
 
+  // Run state that is not architectural; older versions ignore this file.
+  Filesystem::path runStatePath = dirPath / "runstate";
+  {
+    std::ofstream ofs(runStatePath.string(), std::ios::trunc);
+    if (not ofs)
+      {
+        std::cerr << "Error: Failed to open snapshot file " << runStatePath << " for write\n";
+        return false;
+      }
+    for (const auto& hartPtr : sysHarts_)
+      {
+        auto state = hartPtr->getRunState();
+        unsigned ix = hartPtr->sysHartIndex();
+        ofs << "roi " << ix << " " << unsigned(state.roiActive) << "\n";
+        ofs << "exec " << ix << " " << state.execCount << "\n";
+        ofs << "timesample " << ix << " " << state.timeSample << "\n";
+      }
+  }
+
   Filesystem::path memPath = dirPath / "memory";
 
   if (snapCompressionType_ == "lz4")
@@ -932,16 +951,22 @@ System<URV>::configAplic(unsigned num_sources, std::span<const TT_APLIC::DomainP
             return false;
           }
       }
-    auto mip = hart.peekCsr(CsrNumber::MIP);
-    mip = hart.overrideWithMvip(mip);
-    int xeip = is_machine ? 11 : 9;
-    if (interState)
-      mip |= 1 << xeip;
-    else
-      mip &= ~(1 << xeip);
-    return hart.pokeCsr(CsrNumber::MIP, mip);
+    if (not is_machine)
+      {
+        // The supervisor-level signal is ORed into MIP.SEIP; it is not the
+        // software-writable SEIP bit, which a CSR write of MIP would change.
+        hart.setAplicSei(interState);
+        return true;
+      }
+    // The machine-level signal is ORed into MIP.MEIP on read, like the supervisor-level
+    // one. Poking MIP would write the software-writable SEIP bit (peekCsr includes the
+    // S-level signal) and the IMSIC's own MEIP updates would erase the APLIC's.
+    hart.setAplicMei(interState);
+    return true;
   };
   aplic_->setDirectCallback(aplicCallback);
+  aplic_->setHartHCallback([this] (unsigned hartIx) -> bool {
+    return hartIx < hartCount_ and ithHart(hartIx)->isRvh(); });
 
   TT_APLIC::MsiDeliveryCallback imsicFunc = [this] (uint64_t addr, uint32_t data) -> bool {
     return imsicMgr_.write(addr, 4, data);
@@ -1040,6 +1065,9 @@ System<URV>::configIommu(const TT_IOMMU::Iommu::Parameters & params, unsigned tl
           }
         return true;
       }
+    // A write by a device other than a hart invalidates the overlapping reservations
+    // of all harts.
+    this->memory_->invalidateAllHartsLr(addr, size);
     switch (size)
       {
         case 1: return this->memory_->write(addr, data8);
@@ -1055,10 +1083,15 @@ System<URV>::configIommu(const TT_IOMMU::Iommu::Parameters & params, unsigned tl
   iommu_->setMemWriteCb(writeCb);
 
   auto sendInvalReqCb = [](uint32_t devId, uint32_t pid, bool pv, uint64_t address, bool global, TT_IOMMU::InvalidationScope scope, uint8_t itag) {
-    printf("Sending invalidation request to device. devId: %u pid: %u pv: %d address: %lu global: %d scope: %d itag: %u\n", devId, pid, pv, address, global, static_cast<int>(scope), itag);
+    std::cout << "Sending invalidation request to device, devId: " << devId << " pid: "
+              << pid << " pv: " << pv << " address: " << address << " global: " << global
+              << " scope: " << static_cast<int>(scope) << " itag: " << itag << '\n';
   };
+
   auto sendPrgrCb = [](uint32_t devId, uint32_t pid, bool pv, uint32_t prgi, uint32_t resp_code, bool dsv, uint32_t dseg) {
-    printf("Sending PageRequestGroupResponse to device. devId: %u pid: %u pv: %d prgi: %u resp code: %u dsv: %d dseg: %u\n", devId, pid, pv, prgi, resp_code, dsv, dseg);
+    std::cout << "Sending PageRequestGroupResponse to device. devId: " << devId << " pid: "
+              << pid << " pv: " << pv << " prgi: " << prgi << " resp code: " << resp_code
+              << " dsv: " << dsv << " dseg: " << dseg << '\n';
   };
 
   iommu_->setSendInvalReqCb(sendInvalReqCb);
@@ -1135,6 +1168,9 @@ System<URV>::configPci(uint64_t configBase, uint64_t mmioBase, uint64_t mmioSize
   };
 
   auto writef = [this](uint64_t addr, size_t size, uint64_t data) -> bool {
+    // A write by a device other than a hart (DMA) invalidates the overlapping
+    // reservations of all harts.
+    this->memory_->invalidateAllHartsLr(addr, size);
     bool ok = false;
     if (size == 1)
       ok = this->memory_->poke(addr, uint8_t(data));
@@ -1455,11 +1491,12 @@ System<URV>::mcmDEvict(Hart<URV>& hart, uint64_t /*time*/, uint64_t addr)
 
 template <typename URV>
 bool
-System<URV>::mcmDWriteback(Hart<URV>& hart, uint64_t /*time*/, uint64_t addr, const std::vector<uint8_t>& rtlData)
+System<URV>::mcmDWriteback(Hart<URV>& hart, uint64_t /*time*/, uint64_t addr, const std::vector<uint8_t>& rtlData,
+                           uint64_t rtlMask, bool exact)
 {
   if (not mcm_ or not dataCache_)
     return false;
-  return hart.template mcmCacheWriteback<McmMem::Data>(addr, rtlData);
+  return hart.template mcmCacheWriteback<McmMem::Data>(addr, rtlData, rtlMask, exact);
 }
 
 
@@ -1878,7 +1915,15 @@ System<URV>::snapshotRun(std::vector<util::file::SharedFile>& traceFiles, const 
           for (auto& hartPtr : sysHarts_)
             hartPtr->setInstructionCountLimit(globalLimit);
 
-          batchRun(traceFiles, true /*waitAll*/, 0 /*stepWindowLo*/, 0 /*stepWindowHi*/, true /*earlyRoiTerminate*/);
+          // A run resumed inside the ROI (see "runstate" in loadSnapshot) is past its
+          // entry, whose snapshot is the one restored (number 0).
+          bool resumedInRoi = roiIx == 0 and
+            std::any_of(sysHarts_.begin(), sysHarts_.end(),
+                        [](const auto& hartPtr) { return hartPtr->traceOn(); });
+          if (resumedInRoi)
+            snapIx_ = 0;
+          else
+            batchRun(traceFiles, true /*waitAll*/, 0 /*stepWindowLo*/, 0 /*stepWindowHi*/, true /*earlyRoiTerminate*/);
 
           offset = hart0.getInstructionCount();
           for (auto& hartPtr : sysHarts_)
@@ -2003,6 +2048,9 @@ System<URV>::loadSnapshot(const std::string& snapDir, bool restoreTrace)
 
   Filesystem::path dirPath = snapDir;
 
+  // Loading the registers pokes the time CSR, which is tied to time_.
+  time_ = 0;
+
   // Restore the register values.
   for (auto& hartPtr : sysHarts_)
     {
@@ -2029,6 +2077,45 @@ System<URV>::loadSnapshot(const std::string& snapDir, bool restoreTrace)
     }
 
 
+  // Run state that is not architectural (absent from older snapshots).
+  Filesystem::path runStatePath = dirPath / "runstate";
+  if (Filesystem::is_regular_file(runStatePath))
+    {
+      std::ifstream ifs(runStatePath.string());
+      std::string line;
+      unsigned lineNum = 0;
+      while (std::getline(ifs, line))
+        {
+          ++lineNum;
+          std::istringstream iss(line);
+          std::string key;
+          unsigned ix = 0;
+          uint64_t val = 0;
+          if (not (iss >> key))
+            continue;
+          if (not (iss >> ix >> val) or ix >= hartCount_)
+            {
+              cerr << "Error: " << runStatePath << ":" << lineNum << ": Bad line: " << line << '\n';
+              return false;
+            }
+          auto& hart = *ithHart(ix);
+          auto state = hart.getRunState();
+          if (key == "roi")
+            state.roiActive = val != 0;
+          else if (key == "exec")
+            state.execCount = val;
+          else if (key == "timesample")
+            state.timeSample = val;
+          else
+            {
+              cerr << "Warning: " << runStatePath << ":" << lineNum << ": Ignoring unknown key: "
+                   << key << '\n';
+              continue;
+            }
+          hart.setRunState(state);
+        }
+    }
+
   Filesystem::path usedBlocksPath = dirPath / "usedblocks";
   std::vector<std::pair<uint64_t,uint64_t>> usedBlocks;
   if (not loadUsedMemBlocks(usedBlocksPath.string(), usedBlocks))
@@ -2036,11 +2123,20 @@ System<URV>::loadSnapshot(const std::string& snapDir, bool restoreTrace)
 
   auto& hart0 = *ithHart(0);
 
+  uint64_t csrTime = time_;  // From the time CSR of the registers file, if any.
+
   Filesystem::path timePath = dirPath / "time";
   if (not loadTime(timePath.string(), time_))
     {
       std::cerr << "Error: Using instruction count for time\n";
       time_ = hart0.getInstructionCount();  // Legacy snapshots.
+    }
+  else if (time_ == 0 and csrTime != 0)
+    {
+      // Older versions saved 0 in the time file.
+      std::cerr << "Warning: Snapshot time file holds 0: using the time CSR of the "
+                << "register file (0x" << std::hex << csrTime << std::dec << ")\n";
+      time_ = csrTime;
     }
 
   auto& syscall = hart0.getSyscall();
@@ -2214,7 +2310,10 @@ System<URV>::saveAplicDomainSnapshot(const Filesystem::path& snapDir,
         ofs << "target " << std::to_string(i) << " 0x" << target << "\n";
     }
 
-  for (unsigned i = 0; i < nsources/32; i++)
+  // Sources are 1 to nsources: the last group holds source nsources.
+  unsigned groups = nsources/32 + 1;
+
+  for (unsigned i = 0; i < groups; i++)
     {
       uint32_t setip = domain->peekSetip(i);
       for (unsigned j = 0; j < 32; j++)
@@ -2224,7 +2323,7 @@ System<URV>::saveAplicDomainSnapshot(const Filesystem::path& snapDir,
         }
     }
 
-  for (unsigned i = 0; i < nsources/32; i++)
+  for (unsigned i = 0; i < groups; i++)
     {
       uint32_t setie = domain->peekSetie(i);
       for (unsigned j = 0; j < 32; j++)
@@ -2497,6 +2596,16 @@ System<URV>::loadAplicDomainSnapshot(const Filesystem::path& snapDir,
           default: assert(false);
         }
     }
+
+  // The supervisor-level direct delivery signal is kept in the hart, not in MIP.
+  if (domain->privilege() == TT_APLIC::Supervisor)
+    for (auto hartIndex : domain->hartIndices())
+      if (hartIndex < sysHarts_.size())
+        sysHarts_.at(hartIndex)->setAplicSei(domain->peekXeip(hartIndex));
+  if (domain->privilege() == TT_APLIC::Machine)
+    for (auto hartIndex : domain->hartIndices())
+      if (hartIndex < sysHarts_.size())
+        sysHarts_.at(hartIndex)->setAplicMei(domain->peekXeip(hartIndex));
 
   // NOLINTNEXTLINE(readability-use-anyofallof)
   for (auto& child : *domain)

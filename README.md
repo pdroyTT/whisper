@@ -18,6 +18,8 @@ Whisper
 
 [Memory Consistency Checks](#Consistency)
 
+[Running the RISC-V Architectural Tests](#ArchTests)
+
 [Enabling Code Coverage](#Coverage)
 
 [Python Support](#Python)
@@ -797,6 +799,17 @@ instructions will trigger an exception.
 When true, makes misaligned data exceptions have priority over page and access
 fault exceptions. Default is true.
 
+###  misal_on_cacheability_cross
+When true, a load, store or AMO that crosses a page boundary into a page with
+different cacheability (cacheable vs. non-cacheable, after PBMT override) takes a
+load/store address-misaligned exception. For vector instructions this is applied per
+element access, and only for active (unmasked) elements. Default is false.
+
+###  misal_on_nc_line_cross
+When true, a non-cacheable load, store or AMO that crosses a cache line boundary
+takes a load/store address-misaligned exception. The line size is the one set with the
+cache line size option (64 by default). Default is false.
+
 ###  page_fault_on_first_access
 When true, makes first access to a page table entry trigger a page fault.
 Default is true.
@@ -832,9 +845,21 @@ as is.
 When true, causes reservations to be canceled on traps. Default is false.
 
 ### debug_park_loop
-Defines the address of the entry point of the debug mode park
-look. Whisper will jump to this address upon entering debug mode if
-this address is not an all ones bit pattern. Default: all ones bit pattern.
+Defines the address of the entry point of the debug mode park loop (also know as the debug
+mode program buffer). Whisper will jump to this address upon entering debug mode if this
+address is not an all ones bit pattern. If not all ones, the specified address must be a
+multiple of 4. Default: all ones bit pattern.
+
+### debug_park_loop_bytes
+Defines the size of the debug park loop program in bytes. The size must be a multiple of
+4 between 0 and 64.  Default is 64.
+
+### debug_module_address_range
+Defines the address range of the debug module. The value is an array of 2 addresses
+specifying the start and end address of the range respectively where the end is exclusive.
+The default is [0, 0] implying no debug module. Load/store addresses in this range
+are exepmt from PMA/PMP checking when the hart is in debug mode and is executing
+from the program buffer.
 
 ### debug_trap_address
 Defines the address of the debug mode exception handler.  Whisper will
@@ -913,6 +938,23 @@ privilege rules. Example:
       }
 ```
 
+The "virtual_counterpart" field maps a custom CSR to another custom CSR
+when accessed in virtual mode (V=1), similar to the way SEPC maps to
+VSEPC. Its value is the name of the target CSR which must be marked
+with "is_h_extension" set to true; the mapped CSR must not be so
+marked. CSR instructions executed in VS or VU mode that name the mapped
+CSR read/write the target instead. The privilege check uses the mapped
+CSR (e.g. a user-level CSR remains accessible in VU mode even if its
+target is a supervisor-level CSR). Direct access to the target from VS
+or VU mode raises a virtual instruction exception (it is a hypervisor
+CSR). Example:
+```
+     "csr" : {
+         "myucsr"  : { "number" : "0x8c1", "virtual_counterpart" : "myvucsr" },
+         "myvucsr" : { "number" : "0x8c0", "is_h_extension" : true, "privilege_mode" : "s" }
+      }
+```
+
 For CSRs with shared base name and different integer suffixes
 (e.g. pmpaddr0, pmpaddr1, ...), the configurations may be defined
 for each CSR or a common configuration may be defined
@@ -977,6 +1019,12 @@ The vector configuration is an object with the following fields:
 * fp_usum_nan_canonicalize: for each EEW, enables use of canonical NaN in
   vfredusum/vfwredusum result, default is false.
 
+* fp_usum_no_active_elements_passthrough: for each EEW, vfredusum/vfwredusum with no active
+  element write vs1[0] unchanged to vd[0] and raise no flags, default is false.
+
+* fp_usum_256b_chunk_64b_fold: for each EEW, enables the 256-bit chunk, 64-bit fold
+  summation order of tree-mode vfredusum/vfwredusum, default is false.
+
 * dot_product_partition: for each EEW (only "e8" and "e16" have any effect, matching the
   Zvfqwdota8f/Zvfqwbdota8f and Zvfwdota16bf/Zvfwbdota16bf RVBNA floating-point dot-product
   extensions respectively), configures the RVBNA partition size ("n", a power of 2) and
@@ -1005,11 +1053,17 @@ The vector configuration is an object with the following fields:
 
 * vmvr_ignore_vill: when true, vmvr instructions ignore the vtype.vill bit.
 
-* log_masked_load: when true print to the log file (non-csv) the addresses of the
-  masked off elements of vector load instructions.
+* log_masked_load: when true print to the log file the addresses of the masked off
+  and tail elements of vector load instructions, the csv log marking each with an "m"
+  suffix. When false (default), the non-csv log omits them, and the csv log prints a
+  masked off element as a bare "m", which keeps the position of every element in the
+  list, and omits the tail elements.
 
-* log_masked_store: when true print to the log file (non-csv) the addresses of the
-  masked off elements of vector store instructions.
+* log_masked_store: when true print to the log file the addresses of the masked off
+  elements of vector store instructions, the csv log marking each with an "m" suffix.
+  When false (default), the non-csv log omits them, and the csv log prints each as
+  "m=0", which keeps the position of every element in the list and gives every element
+  of a store a value.
 
 * tt_clear_tval_vl_egs: when true, we clear the \*tval register if a vector cryptography
   instruction would fail the "vl is an integer multiple of EGS" constraint.
@@ -1043,6 +1097,22 @@ The advanced core local interrupt controller (aclint) configuration is an object
   count to fake a timer value and that is too fast for Linux which expect a much lower
   frequency for its timer). Default value is 10000.
 * timecmp_reset: reset value of mtimecmp
+
+###  simple_interrupt_generator
+Address of a 32-byte memory-mapped device, register-compatible with the simple
+interrupt generator of the RISC-V Sail model, that raises and lowers interrupts on
+stores so that a test can request them. It has three 32-bit registers:
+* offset 0, version: reads 0x00010001 (version 1.1); writes are ignored.
+* offset 4, platform interrupts: reads 0. A write sets (bit 31 = 1) or clears (bit 31 = 0)
+  the pending bits of MIP selected by bits 11 (MEIP), 9 (SEIP), 3 (MSIP) and 1 (SSIP).
+  These bits are OR-ed into MIP as read, so a software write to MIP.SSIP or MIP.SEIP
+  does not clear them. SEIP and SSIP are ignored when S is disabled.
+* offset 8, guest external interrupts (only while H is enabled): reads 0. A write sets
+  (bit 31 = 1) or clears (bit 31 = 0) the HGEIP bit whose number (1 to GEILEN) is in bits 5:0.
+
+Any other scalar load or store to the region takes an access fault: a size other than 4 bytes, a
+misaligned address (unless the hart raises address-misaligned first), another offset, a
+store that sets a bit not listed above, or a guest number outside 1 to GEILEN.
 
 ###  enable_mtip
 When set to false, disable delivery of the MTIP interrupts (bit 7 in MIP). Default is true.
@@ -1331,6 +1401,50 @@ data of read/write operations associated with load/store/amo
 instructions. We use such information to check the preserved program
 order (ppo) rules of RISC-V.
 
+<a name="ArchTests"/>
+
+# Running the RISC-V Architectural Tests
+
+The RISC-V Architectural Certification Tests (ACT4, on the `act4` branch of
+[riscv-arch-test](https://github.com/riscv/riscv-arch-test/tree/act4)) include
+Whisper configurations in `config/whisper/`: `whisper-rv32-m`, `whisper-rv32-mu`,
+`whisper-rv32-max` and their RV64 counterparts. Each one holds a Whisper JSON
+configuration file and a `run_cmd.txt` with the Whisper command used to run the tests.
+RISCOF is no longer used to run the architectural tests.
+
+Install the prerequisites listed in the riscv-arch-test README (mise, a RISC-V
+compiler, and the Sail reference model). Put the `whisper` executable on your `PATH`:
+either add the build directory (`build-Linux` after `make`) or run
+`make install INSTALL_DIR=<dir>` and add `<dir>`. Then run:
+
+```
+git clone -b act4 https://github.com/riscv/riscv-arch-test.git
+cd riscv-arch-test
+make whisper              # all Whisper configurations
+make whisper-rv64-max     # a single configuration
+```
+
+Each target generates the tests, compiles self-checking ELFs into
+`work/<config>/elfs`, runs every ELF on Whisper, and reports each test as passed or
+failed. Set `EXTENSIONS` (e.g. `EXTENSIONS=I,M`) to build and run a subset of the
+tests, and `DEBUG=True` to also write a Whisper log for each test (this makes ELF
+generation much slower). riscv-arch-test's own CI builds Whisper at the commit pinned in
+`.github/scripts/install-whisper.sh`.
+
+A few test suites are expected to fail on Whisper because the Sail reference model
+cannot match Whisper's configuration. riscv-arch-test's CI skips them; they are listed,
+with the reason for each, under `exclude_extensions` in `config/whisper/ci.yaml`. To
+skip them locally, pass the same names, e.g.
+`make whisper EXCLUDE_EXTENSIONS=H_vucsr,Ssstrict_Sm_CSR,...`.
+
+The expected results compiled into the ELFs come from running Sail with each
+configuration's `sail.json` and UDB configuration file (`whisper-*.yaml`), so a test
+configuration is the whole directory, not just `whisper.json`. To test a different
+Whisper build, change the command in `run_cmd.txt` or run the ELFs directly with
+`./run_tests.py "<whisper command>" work/<config>/elfs`. To test a different hart
+configuration, copy one of the `config/whisper/` directories and change
+`whisper.json`, `sail.json` and the UDB file together.
+
 <a name="Coverage" />
 
 # Enabling Code Coverage
@@ -1356,12 +1470,14 @@ enabled with optimization disabled to get the most accurate line information.
 Coverage information will be aggregated across invocations into a .gcda file for each
 source file in the build.  These .gcda files should be created beside the .gcno file but
 may be put in a different place depending on the working directory.  Running tests from
-the repository root should prevent this issue, but some testing tools (e.g. riscof) run
-tests in their own working directory.  The output directory of these .gcda files can be
-controlled using the `GCOV_PREFIX` and `GCOV_PREFIX_STRIP` environment variables, so set
-these values if necessary so that the .gcda file is created next to the .gcno file (for
-example, running riscof with a local bazel build likely requires `GCOV_PREFIX=[Whisper
-repo root absolute path]` and `GCOV_PREFIX_STRIP=3`).
+the repository root should prevent this issue, but some test flows (e.g. the
+[architectural tests](#ArchTests)) run Whisper from their own working directory.  The
+output directory of these .gcda files can be controlled using the `GCOV_PREFIX` and
+`GCOV_PREFIX_STRIP` environment variables, so set these values if necessary so that the
+.gcda file is created next to the .gcno file (for example, a local bazel build likely
+requires `GCOV_PREFIX=[Whisper repo root absolute path]` and `GCOV_PREFIX_STRIP=3`).
+For the architectural tests, the variables can be set at the start of the command in
+`run_cmd.txt`.
 
 3. Use `lcov` to aggregate the coverage information from the .gcda files into a single
 coverage report.  Invoke `lcov` with `--output-file [report name; for example,
@@ -1422,7 +1538,15 @@ Zvabd, Smdbltrp, Ssdbltrp, Zibi, Zabha, Zalasr, Zilx, Svvptc, Zilsd, Zclsd, Zvfb
 Smcsps, Sscsps, Smip, Ssip, Smijt, Ssijt, Smehv, Ssehv, Smnip, Ssnip,
 Smidctrl, Ssidctrl, Smcdeleg, Smcsrind, Sscsrind, Smcntrpmf, Smepmp, Zvqwdota8i,
 Zvqwbdota8i, Zvqwdota16i, Zvqwbdota16i, Zvfbdota32f, Zvfwdota16bf, Zvfqwdota8f,
-Zvfqwbdota8f, Zvfwbdota16bf, Svrsw60t59b
+Zvfqwbdota8f, Zvfwbdota16bf, Svrsw60t59b, Zvtbase, Zvt8e, Zvt16e, Zvt64e, Zvti8i32mm,
+Zvtofp8fmm, Zvtfp16fmm, Zvtbf16fmm, Zvtfmm, Zvtdmm
+
+The Zvt (matrix multiply) extensions follow version 0.5 of the Zvt specification. Zvt8e,
+Zvt16e, and Zvt64e (TEW=8, 16, and 64 tile moves, loads, and stores) require Zvtbase. Each
+computational extension requires Zvtbase and the tile moves/loads/stores of its
+multiplicand width: Zvti8i32mm and Zvtofp8fmm require Zvt8e, Zvtfp16fmm and Zvtbf16fmm
+require Zvt16e, Zvtdmm requires Zvt64e. A SEW/TWIDEN combination that is not supported by
+any enabled Zvt extension sets vtype.vill when configured with msetmtype[i].
 
 An extension is active if it is in the ISA string (--isa command line option or value of
 the "isa" tag in the configuraion file) and if it is not inhibited by a run-time control.

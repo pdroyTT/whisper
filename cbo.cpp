@@ -103,6 +103,10 @@ Hart<URV>::determineCboException(uint64_t& addr, uint64_t& gpa, uint64_t& pa, bo
         return EC::STORE_ACC_FAULT;
     }
 
+  // Synchronous injected CMO fault comes from an implicit access (e.g. page table walk).
+  if (injectException_ != EC::NONE and injectExceptionIsLd_)
+    return injectException_;
+
   return EC::NONE;
 }
 
@@ -143,20 +147,16 @@ Hart<URV>::execCbo_clean(const DecodedInst* di)
   SenvcfgFields<uint64_t> senvf(isRvs()? csRegs_.read64(CN::SENVCFG) : 0);
   HenvcfgFields<uint64_t> henvf(isRvh()? csRegs_.read64(CN::HENVCFG) : 0);
 
-  bool is_u = pm == PM::User and not virtMode_;
-  bool is_vu = pm == PM::User and virtMode_;
-  bool is_vs = pm == PM::Supervisor and virtMode_;
-
   // Spec pseudo-code does not gate SENNVCFG with S extension being implemented, we do
   // with the isRvs() below. Spec should be fixed.
   if ( (pm != PM::Machine and not menvf.bits_.CBCFE) or
-       (isRvs() and is_u and not senvf.bits_.CBCFE) )
+       (isRvs() and uPriv() and not senvf.bits_.CBCFE) )
     {
       illegalInst(di);
       return;
     }
-  if ( (is_vs and not henvf.bits_.CBCFE) or
-       (is_vu and not (henvf.bits_.CBCFE and senvf.bits_.CBCFE)) )
+  if ( (vsPriv() and not henvf.bits_.CBCFE) or
+       (vuPriv() and not (henvf.bits_.CBCFE and senvf.bits_.CBCFE)) )
     {
       virtualInst(di);
       return;
@@ -187,8 +187,7 @@ Hart<URV>::execCbo_clean(const DecodedInst* di)
 
   ldStPhysAddr1_ = ldStPhysAddr2_ = physAddr;
 
-  if (traceCacheOn_)
-    traceCache(virtAddr, physAddr, physAddr, false, false, false, false, true);
+  // The cleaned line stays valid in the cache: nothing to trace.
 }
 
 
@@ -210,20 +209,16 @@ Hart<URV>::execCbo_flush(const DecodedInst* di)
   SenvcfgFields<uint64_t> senvf(isRvs()? csRegs_.read64(CN::SENVCFG) : 0);
   HenvcfgFields<uint64_t> henvf(isRvh()? csRegs_.read64(CN::HENVCFG) : 0);
 
-  bool is_u = pm == PM::User and not virtMode_;
-  bool is_vu = pm == PM::User and virtMode_;
-  bool is_vs = pm == PM::Supervisor and virtMode_;
-
   // Spec pseudo-code does not gate SENNVCFG with S extension being implemented, we do
   // with the isRvs() below. Spec should be fixed.
   if ( (pm != PM::Machine and not menvf.bits_.CBCFE) or
-       (isRvs() and is_u and not senvf.bits_.CBCFE) )
+       (isRvs() and uPriv() and not senvf.bits_.CBCFE) )
     {
       illegalInst(di);
       return;
     }
-  if ( (is_vs and not henvf.bits_.CBCFE) or
-       (is_vu and not (henvf.bits_.CBCFE and senvf.bits_.CBCFE)) )
+  if ( (vsPriv() and not henvf.bits_.CBCFE) or
+       (vuPriv() and not (henvf.bits_.CBCFE and senvf.bits_.CBCFE)) )
     {
       virtualInst(di);
       return;
@@ -253,6 +248,10 @@ Hart<URV>::execCbo_flush(const DecodedInst* di)
     }
 
   ldStPhysAddr1_ = ldStPhysAddr2_ = physAddr;
+
+  // The flushed line is written back and invalidated.
+  if (traceCacheOn_)
+    traceCache(virtAddr, physAddr, physAddr, false, false, false, false, true);
 }
 
 
@@ -274,20 +273,16 @@ Hart<URV>::execCbo_inval(const DecodedInst* di)
   SenvcfgFields<uint64_t> senvf(isRvs()? csRegs_.read64(CN::SENVCFG) : 0);
   HenvcfgFields<uint64_t> henvf(isRvh()? csRegs_.read64(CN::HENVCFG) : 0);
 
-  bool is_u = pm == PM::User and not virtMode_;
-  bool is_vu = pm == PM::User and virtMode_;
-  bool is_vs = pm == PM::Supervisor and virtMode_;
-
   // Spec pseudo-code does not gate SENNVCFG with S extension being implemented, we do:
   // the isRvs() below. Spec should be fixed.
   if ( (pm != PM::Machine and menvf.bits_.CBIE == 0) or
-       (isRvs() and is_u and senvf.bits_.CBIE == 0) )
+       (isRvs() and uPriv() and senvf.bits_.CBIE == 0) )
     {
       illegalInst(di);
       return;
     }
-  if ( (is_vs and henvf.bits_.CBIE == 0) or
-       (is_vu and (henvf.bits_.CBIE == 0 or senvf.bits_.CBIE == 0)) )
+  if ( (vsPriv() and henvf.bits_.CBIE == 0) or
+       (vuPriv() and (henvf.bits_.CBIE == 0 or senvf.bits_.CBIE == 0)) )
     {
       virtualInst(di);
       return;
@@ -345,20 +340,16 @@ Hart<URV>::execCbo_zero(const DecodedInst* di)
   SenvcfgFields<uint64_t> senvf(isRvs()? csRegs_.read64(CN::SENVCFG) : 0);
   HenvcfgFields<uint64_t> henvf(isRvh()? csRegs_.read64(CN::HENVCFG) : 0);
 
-  bool is_u = pm == PM::User and not virtMode_;
-  bool is_vu = pm == PM::User and virtMode_;
-  bool is_vs = pm == PM::Supervisor and virtMode_;
-
   // Spec pseudo-code does not gate SENNVCFG with S extension being implemented, we do
   // with the isRvs() below. Spec should be fixed.
   if ( (pm != PM::Machine and not menvf.bits_.CBZE) or
-       (isRvs() and is_u and not senvf.bits_.CBZE) )
+       (isRvs() and uPriv() and not senvf.bits_.CBZE) )
     {
       illegalInst(di);
       return;
     }
-  if ( (is_vs and not henvf.bits_.CBZE) or
-       (is_vu and not (henvf.bits_.CBZE and senvf.bits_.CBZE)) )
+  if ( (vsPriv() and not henvf.bits_.CBZE) or
+       (vuPriv() and not (henvf.bits_.CBZE and senvf.bits_.CBZE)) )
     {
       virtualInst(di);
       return;
@@ -409,12 +400,18 @@ Hart<URV>::execCbo_zero(const DecodedInst* di)
       return;
     }
 
-  uint64_t pa = cacheLineAlign(physAddr);
+  const uint64_t lineAddr = cacheLineAlign(physAddr);
+  uint64_t pa = lineAddr;
+
+  // The zeroing stores invalidate the reservations of other harts that overlap the block.
+  memory_.invalidateOtherHartLr(hartIx_, pa, cacheLineSize_);
+
   for (unsigned i = 0; i < cacheLineSize_; i += 8, pa += 8)
     memWrite(pa, pa, uint64_t(0));
 
+  // Trace the zeroed line (pa now points past it).
   if (traceCacheOn_)
-    traceCache(virtAddr, pa, pa, false, true, false, false, false);
+    traceCache(virtAddr, lineAddr, lineAddr, false, true, false, false, false);
 }
 
 

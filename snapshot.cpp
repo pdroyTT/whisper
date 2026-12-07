@@ -52,8 +52,15 @@ Hart<URV>::saveSnapshotRegs(const std::string & filename)
 	  ofs << "f " << std::dec << i << " 0x" << std::hex << val << std::dec << "\n";
       }
 
-  // Write control & status registers. Write MISA first.
+  // Write control & status registers. Write MISA first. A CSR is left out if it is 0
+  // and reset leaves it 0 (its reset value is 0 and no reset code changed it), since
+  // loading a snapshot starts from reset.
   using CN = CsrNumber;
+  auto zeroAfterReset = [this] (unsigned ix, const Csr<URV>* csr) {
+    if (csr->getResetValue() != 0)
+      return false;
+    return ix >= postResetCsrs_.size() or postResetCsrs_.at(ix) == 0;
+  };
   ofs << std::hex;
   auto csr = csRegs_.findCsr(CN::MISA);
   if (csr)
@@ -64,7 +71,7 @@ Hart<URV>::saveSnapshotRegs(const std::string & filename)
       auto csr = csRegs_.findCsr(CN(i));
       if (not csr or not csr->isImplemented())
 	continue;
-      if (csr->read() == 0 and csr->getResetValue() == 0)
+      if (csr->read() == 0 and zeroAfterReset(i, csr))
 	continue;
       ofs << "c 0x" << i << " 0x" << csr->read() << "\n";
     }
@@ -74,12 +81,27 @@ Hart<URV>::saveSnapshotRegs(const std::string & filename)
       if ( (i == unsigned(CN::MISA)) or
 	   (i >= unsigned(CN::PMACFG0) and i <= unsigned(CN::PMACFG15)))
 	continue;
+      // Indirect register windows: their value is that of the register selected by
+      // xISELECT, which is saved where it lives; the loader ignores them.
+      if ((i >= unsigned(CN::MIREG) and i <= unsigned(CN::MIREG6)) or
+          (i >= unsigned(CN::SIREG) and i <= unsigned(CN::SIREG6)) or
+          (i >= unsigned(CN::VSIREG) and i <= unsigned(CN::VSIREG6)))
+        continue;
       auto csr = csRegs_.findCsr(CN(i));
       if (not csr or not csr->isImplemented())
 	continue;
-      if (csr->read() == 0 and csr->getResetValue() == 0)
+      if (csr->read() == 0 and zeroAfterReset(i, csr))
 	continue;
       ofs << "c 0x" << i << " 0x" << csr->read() << "\n";
+    }
+
+  // Write the debug triggers: tdata1/tdata2/tdata3 above reach only the trigger selected
+  // by tselect (and are not kept in the CSR objects).
+  for (unsigned i = 0; i < csRegs_.triggers_.size(); ++i)
+    {
+      uint64_t d1 = 0, d2 = 0, d3 = 0;
+      if (peekTrigger(i, d1, d2, d3))
+	ofs << "t " << std::dec << i << std::hex << " 0x" << d1 << " 0x" << d2 << " 0x" << d3 << "\n";
     }
   ofs << std::dec;
 
@@ -309,9 +331,8 @@ Hart<URV>::loadSnapshotRegs(const std::string & filename)
           // Poke to propagate updates to cached values
 	  if (csr and csr->isImplemented())
             {
-              if ((csrNum >= CsrNumber::MIREG and csrNum <= CsrNumber::MIREG6) or
-                  (csrNum >= CsrNumber::SIREG and csrNum <= CsrNumber::SIREG6) or
-                  (csrNum >= CsrNumber::VSIREG and csrNum <= CsrNumber::VSIREG6))
+              // The ranges between the *ireg CSRs include miph/siph/vsiph on RV32.
+              if (isIregCsr(csrNum))
                 continue;
               if (csrNum == CsrNumber::MSTATUS)
                 {
@@ -370,6 +391,19 @@ Hart<URV>::loadSnapshotRegs(const std::string & filename)
 		     << ": No such FP register: " << line << '\n';
             }
         }
+      else if (type == "t") // Debug trigger: number, tdata1, tdata2, tdata3
+	{
+	  uint64_t d2 = 0, d3 = 0;
+	  if (not loadRegNumAndValue(iss, num, val) or not loadSnapshotValue(iss, d2) or
+	      not loadSnapshotValue(iss, d3))
+	    {
+	      errors++;
+	      continue;
+	    }
+	  if (not pokeTrigger(num, val, d2, d3))
+	    cerr << "Error: Register snapshot loader: Line " << lineNum
+		 << ": No such trigger: " << line << '\n';
+	}
       else if (type == "v") // Vector registers
 	{
 	  if (isRvv())
@@ -392,15 +426,20 @@ Hart<URV>::loadSnapshotRegs(const std::string & filename)
 	}
     }
 
+  // Use the setters so that state derived from the modes follows them: the CSR file's VS
+  // mapping of S-level CSRs, the cached vsstatus, address translation, and Smcntrpmf
+  // filtering. Set V first: setPrivilegeMode uses it.
+  setVirtualMode(virtMode);
   setPrivilegeMode(privMode);
-  virtMode_ = virtMode;
 
   // We poke MSTATUS before vector CSRs but after all other CSRs to prevent corruption.
-  if (foundMstatus)
-    pokeCsr(CsrNumber::MSTATUS, mstatus);
+  // On RV32, poke MSTATUSH first: a poke of MSTATUS while MSTATUSH.MDT still has its
+  // reset value 1 would clear MSTATUS.MIE.
   if constexpr (sizeof(URV) == 4)
     if (foundMstatush)
       pokeCsr(CsrNumber::MSTATUSH, mstatush);
+  if (foundMstatus)
+    pokeCsr(CsrNumber::MSTATUS, mstatus);
 
   // Vector CSRs are deferred because pokeCsr silently ignores them when MSTATUS.VS is
   // Off.  The snapshot may legitimately have VS=Off (e.g. after a context switch) while
@@ -408,15 +447,16 @@ Hart<URV>::loadSnapshotRegs(const std::string & filename)
   // pokes go through, then restore the original MSTATUS value.
   if (not deferredVecCsrs.empty())
     {
-      bool tempEnabled = not isVecEnabled();
-      if (tempEnabled)
-        pokeCsr(CsrNumber::MSTATUS, mstatus | (URV(1) << 9));  // VS = Initial
+      URV savedMstatus = peekCsr(CsrNumber::MSTATUS);
+
+      if (not isVecEnabled())
+        pokeCsr(CsrNumber::MSTATUS, savedMstatus | (URV(1) << 9));  // VS = Initial
 
       for (auto& [csrNum, csrVal] : deferredVecCsrs)
         pokeCsr(csrNum, URV(csrVal));
 
-      if (tempEnabled)
-        pokeCsr(CsrNumber::MSTATUS, mstatus);
+      // Writing the vector CSRs marks VS dirty: restore MSTATUS (VS and SD) as saved.
+      pokeCsr(CsrNumber::MSTATUS, savedMstatus);
     }
 
   // Restore MIP to its snapshot value (or clear it). CSR poke side effects during loading

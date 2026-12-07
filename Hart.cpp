@@ -331,9 +331,11 @@ Hart<URV>::enableReproducibleSeed(bool flag)
       return;
     }
 
-  // Key SEED on the reading instruction's position. PerfApi sets the instruction count to
-  // tag-1 before both its execute and retire steps, so the two reads of one SEED access agree.
-  csRegs_.setSeedKeySource([this]() { return getInstructionCount(); });
+  // Key SEED on the reading instruction's position: the executed instruction count. PerfApi
+  // sets the instruction count to tag-1 before both its execute and retire steps, so the two
+  // reads of one SEED access agree. With --roi, getInstructionCount() is the ROI count, which
+  // does not advance outside the ROI: every read there would return the same value.
+  csRegs_.setSeedKeySource([this]() { return execCount_; });
 }
 
 
@@ -397,6 +399,10 @@ Hart<URV>::setupVirtMemCallbacks()
     bool ok = pma.isWrite() and pma.isRsrv() and not (pma.isIo() or pma.isNc());
     if (not ok)
       return false;
+
+    // The A/D update is a store by this hart: invalidate the reservations of other harts
+    // that overlap the PTE.
+    memory_.invalidateOtherHartLr(hartIx_, addr, size);
 
     if (size == 4)
       {
@@ -515,53 +521,48 @@ Hart<URV>::getImplementedCsrs(std::vector<CsrNumber>& vec) const
 
 
 template <typename URV>
-unsigned
-Hart<URV>::countImplementedPmpRegisters() const
+bool
+Hart<URV>::checkPmpCsrs() const
 {
   using std::cerr;
 
-  unsigned count = 0;
-
-  auto num = unsigned(CsrNumber::PMPADDR0);
-  for (unsigned ix = 0; ix < 64; ++ix, ++num)
-    if (csRegs_.isImplemented(CsrNumber(num)))
-      count++;
-
-  if (count and count != 16 and count != 64 and hartIx_ == 0)
-    cerr << "Warning: Some but not all PMPADDR CSRs are implemented\n";
-
-  unsigned cfgCount = 0;
-  if (mxlen_ == 32)
+  for (unsigned ix = 0; ix < 64; ++ix)
     {
-      num = unsigned(CsrNumber::PMPCFG0);
-      for (unsigned ix = 0; ix < 16; ++ix, ++num)
-        if (csRegs_.isImplemented(CsrNumber(num)))
-          cfgCount++;
-      if (count and cfgCount != 4 and cfgCount != 16 and hartIx_ == 0)
-        cerr << "Warning: Physical memory protection enabled but only "
-	     << cfgCount << "/16" << " PMPCFG CSRs implemented\n";
-    }
-  else
-    {
-      num = unsigned(CsrNumber::PMPCFG0);
-      for (unsigned ix = 0; ix < 16; ++ix, ++num)
-        if (csRegs_.isImplemented(CsrNumber(num)))
-          {
-            if ((ix & 1) == 1)
-              cerr << "Error: Odd numbered PMPCFG" << ix << " CSR should not be implemented.\n";
-            cfgCount++;
-          }
-
-      // Count should be 0, 16, or 14. cfgCount should be count/8.
-      if (cfgCount != count / 8)
+      auto num = CsRegs<URV>::advance(CsrNumber::PMPADDR0, ix);
+      if (not csRegs_.isImplemented(num))
         {
-          cerr << "Error: The number of implemented PMPADDR CSRs is " << count
-               << ", but the number of implemented PMPCFG CSRs is " << cfgCount
-               << " (should be " << count << "/8 = " << (count/8) << ")\n";
+          cerr << "Error: CSR PMPADDR" << ix << " is marked not implemented in the config file.\n";
+          cerr << "Error: All 64 PMPADDR CSRs must be implemented.\n";
+          return false;
         }
     }
 
-  return count;
+  if (mxlen_ == 32)
+    {
+      for (unsigned ix = 0; ix < 16; ++ix)
+        {
+          auto num = CsRegs<URV>::advance(CsrNumber::PMPCFG0, ix);
+          if (csRegs_.isImplemented(num))
+            continue;
+          cerr << "Error: CSR PMPCFG" << ix << " is marked not implemented in the config file.\n";
+          cerr << "Error: All 16 PMPCFG CSRs must be implemented.\n";
+          return false;
+        }
+    }
+  else
+    {
+      for (unsigned ix = 0; ix < 16; ++ix)
+        {
+          auto num = CsRegs<URV>::advance(CsrNumber::PMPCFG0, ix);
+          if (csRegs_.isImplemented(num) or (ix % 2) != 0)
+            continue;
+          cerr << "Error: CSR PMPCFG" << ix << " is marked not implemented in the config file.\n";
+          cerr << "Error: All even numbered PMPCFG CSRs must be implemented.\n";
+          return false;
+        }
+    }
+
+  return true;
 }
 
 
@@ -585,7 +586,7 @@ Hart<URV>::processExtensions(bool verbose)
   flag = flag and isa_.isEnabled(RvExtension::H);
   enableHypervisorMode(flag);
 
-  flag = value & 1;  // MISA.A  : AMO
+  flag = value & 1;  // MISA.A  : AMO and LRSC.
   enableExtension(RvExtension::Zaamo, isa_.isEnabled(RvExtension::Zaamo));
   enableExtension(RvExtension::Zalrsc, isa_.isEnabled(RvExtension::Zalrsc));
 
@@ -745,6 +746,18 @@ Hart<URV>::processExtensions(bool verbose)
   enableExtension(RvExtension::Zvfqwbdota8f, isa_.isEnabled(RvExtension::Zvfqwbdota8f));
   enableExtension(RvExtension::Zvfwbdota16bf, isa_.isEnabled(RvExtension::Zvfwbdota16bf));
 
+  enableExtension(RvExtension::Zvtbase, isa_.isEnabled(RvExtension::Zvtbase));
+  enableExtension(RvExtension::Zvt8e, isa_.isEnabled(RvExtension::Zvt8e));
+  enableExtension(RvExtension::Zvt16e, isa_.isEnabled(RvExtension::Zvt16e));
+  enableExtension(RvExtension::Zvt64e, isa_.isEnabled(RvExtension::Zvt64e));
+  enableExtension(RvExtension::Zvti8i32mm, isa_.isEnabled(RvExtension::Zvti8i32mm));
+  enableExtension(RvExtension::Zvtofp8fmm, isa_.isEnabled(RvExtension::Zvtofp8fmm));
+  enableExtension(RvExtension::Zvtfp16fmm, isa_.isEnabled(RvExtension::Zvtfp16fmm));
+  enableExtension(RvExtension::Zvtbf16fmm, isa_.isEnabled(RvExtension::Zvtbf16fmm));
+  enableExtension(RvExtension::Zvtfmm, isa_.isEnabled(RvExtension::Zvtfmm));
+  enableExtension(RvExtension::Zvtdmm, isa_.isEnabled(RvExtension::Zvtdmm));
+  enableExtension(RvExtension::Ztso,   isa_.isEnabled(RvExtension::Ztso));
+
   // Smehv requires Smijt.
   flag = isa_.isEnabled(RvExtension::Smijt) and isa_.isEnabled(RvExtension::Smehv);
   enableExtension(RvExtension::Smehv,    flag);
@@ -881,7 +894,6 @@ Hart<URV>::updateMemoryProtection()
   virtMem_.flushPteCache();  // PMP regions changed -> cached PTE access results stale.
 
   const unsigned count = 64;
-  unsigned impCount = 0;  // Count of implemented PMP registers
 
   for (unsigned ix = 0; ix < count; ++ix)
     {
@@ -891,11 +903,6 @@ Hart<URV>::updateMemoryProtection()
       if (not csr->isImplemented())
         continue;
 
-      if (csr->getPokeMask() == 0 and csr->getResetValue() == 0)
-        continue;
-
-      ++impCount;
-
       uint64_t low = 0, high = 0;
 
       Pmp pmp;
@@ -903,8 +910,24 @@ Hart<URV>::updateMemoryProtection()
         pmpMgr_.defineRegion(low, high, pmp, ix);
     }
 
+  unsigned cfgCount = 0;  // Count of PMPCFG CSRs that are not hardwired to zero.
+  for (unsigned ix = 0; ix < 16; ++ix)
+    {
+      if (rv64_ and (ix % 2) == 1)
+        continue;   // Odd numbered PMPCFG CSR in rv64
+
+      auto csrn = CsRegs<URV>::advance(CsrNumber::PMPCFG0, ix);
+      auto csr = csRegs_.findCsr(csrn);
+      assert(csr);
+      if (csr->getPokeMask() == 0 and csr->getResetValue() == 0)
+        continue;
+      ++cfgCount;
+    }
+
+  pmpEnabled_ = false;
+
 #ifndef FAST_SLOPPY
-  pmpEnabled_ = impCount > 0;
+  pmpEnabled_ = cfgCount > 0;   // No PMP if all PMPCFG CSRs hardwired to 0.
 #endif
 
   pmpMgr_.enable(pmpEnabled_);
@@ -954,7 +977,7 @@ Hart<URV>::updateAddressTranslation()
 	if ((satp.bits_.MODE >= 1 and satp.bits_.MODE <= 7) or satp.bits_.MODE >= 12)
 	  satp.bits_.MODE = 0;
 
-      if (virtMode_)
+      if (virtMode())
         virtMem_.configStage1(VirtMem::Mode(satp.bits_.MODE), satp.bits_.ASID, satp.bits_.PPN,
                               vsstatus_.bits_.SUM);
       else
@@ -1003,6 +1026,7 @@ Hart<URV>::reset(bool resetMemoryMappedRegs)
   setPc(resetPc_);
   currPc_ = pc_;
   bbPc_ = pc_;
+  bbPrevIsBranch_ = true;
 
   // Enable extensions if corresponding bits are set in the MISA CSR.
   processExtensions();
@@ -1022,6 +1046,7 @@ Hart<URV>::reset(bool resetMemoryMappedRegs)
   prevPerfControl_ = perfControl_;
 
   debugMode_ = false;
+  criticalError_ = false;
   updateCachedTriggerState();
 
   dcsrStepIe_ = false;
@@ -1059,7 +1084,6 @@ Hart<URV>::reset(bool resetMemoryMappedRegs)
   updateAddressTranslation();
 
   updateMemoryProtection();
-  countImplementedPmpRegisters();
 
   csRegs_.updateCounterPrivilege();
 
@@ -1123,6 +1147,13 @@ Hart<URV>::reset(bool resetMemoryMappedRegs)
 
   // Apply privilege mode filtering on MCYCLE and MINSTRET (Smcntrpmf extension).
   applySpmcntrpmf();
+
+  // Remember the CSR values reset leaves, including those set by code rather than by the
+  // CSR reset values (e.g. MSTATUS.MDT), for saveSnapshotRegs.
+  postResetCsrs_.assign(size_t(CN::MAX_CSR_) + 1, 0);
+  for (auto ix = unsigned(CN::MIN_CSR_); ix <= unsigned(CN::MAX_CSR_); ++ix)
+    if (auto csr = csRegs_.getImplementedCsr(CN(ix)))
+      postResetCsrs_.at(ix) = csr->read();
 }
 
 
@@ -1130,26 +1161,33 @@ template <typename URV>
 void
 Hart<URV>::resetVector()
 {
+  using std::cerr;
+
   if (isRvv())
     {
       bool configured = vecRegs_.registerCount() > 0;
+      uint32_t isaBytesPerReg = isaVecBytesPerReg();  // Vec size defined by ISA string.
       if (not configured)
         {
-          uint32_t bytesPerReg = isaVecBytesPerReg();
-
-          if (bytesPerReg == 0)
-            bytesPerReg = std::is_same<URV, uint32_t>::value ? 32 : 64;
+          if (isaBytesPerReg == 0)
+            isaBytesPerReg = std::is_same<URV, uint32_t>::value ? 32 : 64;
 
           constexpr uint32_t maxBytesPerElem = std::is_same<URV, uint32_t>::value ? 4 : 8;
           vecRegs_.config(
-                          bytesPerReg,
+                          isaBytesPerReg,
                           1 /*minBytesPerElem*/,
                           maxBytesPerElem,
                           nullptr /*minSewPerLmul*/,
                           nullptr /*maxSewPerLmul*/
                           );
         }
+
       unsigned bytesPerReg = vecRegs_.bytesPerRegister();
+      if (hartIx_ == 0 and bytesPerReg < isaBytesPerReg)
+        cerr << "Warning: The ISA string requires a vector register size of at least "
+             << isaBytesPerReg << " bytes but the configuration defines the size as "
+             << bytesPerReg << "\n";
+
       csRegs_.configCsr(CsrNumber::VLENB, true, bytesPerReg, 0, 0);
       auto vstartBits = uint32_t(std::bit_width(bytesPerReg*8) - 1);  // Log2(bytesPerReg*8)
       URV vstartMask = (URV(1) << vstartBits) - 1;
@@ -1157,33 +1195,30 @@ Hart<URV>::resetVector()
       if (not csr or csr->getWriteMask() != vstartMask)
 	{
 	  if (hartIx_ == 0 and configured)
-	    std::cerr << "Warning: Write mask of CSR VSTART changed to 0x" << std::hex
-		      << vstartMask << " to be compatible with VLEN=" << std::dec
-		      << (bytesPerReg*8) << '\n';
+	    cerr << "Warning: Write mask of CSR VSTART changed to 0x" << std::hex
+                 << vstartMask << " to be compatible with VLEN=" << std::dec
+                 << (bytesPerReg*8) << '\n';
 	  csRegs_.configCsr(CsrNumber::VSTART, true, 0, vstartMask, vstartMask);
 	}
     }
 
   // Make cached vector engine parameters match reset value of the VTYPE CSR.
-  URV value = 0;
-  if (peekCsr(CsrNumber::VTYPE, value))
-    {
-      VtypeFields<URV> vtype(value);
-      bool vill = vtype.bits_.VILL;
-      bool ma = vtype.bits_.VMA;
-      bool ta = vtype.bits_.VTA;
-      auto gm = GroupMultiplier(vtype.bits_.LMUL);
-      auto ew = ElementWidth(vtype.bits_.SEW);
-      vecRegs_.updateConfig(ew, gm, ma, ta, vill);
-      vecRegs_.setAltfmt(vtype.bits_.ALTFMT);
-
-      disas_.setVecSew(ew);
-      disas_.setVecAltfmt(vtype.bits_.ALTFMT);
-    }
+  updateCachedVtype();
 
   // Update cached VL
-  if (peekCsr(CsrNumber::VL, value))
+  if (URV value = 0; peekCsr(CsrNumber::VL, value))
     vecRegs_.elemCount(value);
+
+  // Make cached matrix (Zvt) engine parameters match reset value of the MTYPE CSR.
+  updateCachedMtype();
+
+  // Allocate the matrix tile state if not already configured. Default TE to its
+  // maximum allowed value: VLEN/4.
+  if (isRvzvtbase() and zvtState_.te() == 0)
+    {
+      unsigned vlen = vecRegs_.bytesPerRegister() * 8;
+      zvtState_.config(std::max(vlen / 4, 4u));
+    }
 
   // Set VS to initial in MSTATUS if linux/newlib emulation. This
   // allows linux/newlib program to run without startup code.
@@ -1285,13 +1320,10 @@ template <typename URV>
 void
 Hart<URV>::updateBigEndian()
 {
-  PrivilegeMode pm = privMode_;
-  bool virt = virtMode_;
-  if (mstatusMprv() and not nmieOverridesMprv())
-    {
-      pm = mstatusMpp();
-      virt = mstatus_.bits_.MPV;
-    }
+  // Data endianness follows the effective mode of loads and stores: MPRV applies only in
+  // M-mode, not with mnstatus.NMIE = 0 or in Debug Mode with dcsr.mprven = 0, and MPP = M
+  // means V = 0.
+  auto [pm, virt] = effLdStMode();
 
   if (pm == PrivilegeMode::Machine)
     bigEnd_ = mstatus_.bits_.MBE;
@@ -1304,7 +1336,7 @@ Hart<URV>::updateBigEndian()
     {
       bool tbe = virt? hstatus_.bits_.VSBE : mstatus_.bits_.SBE; // translatiom big end
       virtMem_.setBigEndianStage1(tbe);
-      virtMem_.setBigEndianStage2(tbe);
+      virtMem_.setBigEndianStage2(mstatus_.bits_.SBE);  // G-stage page tables: SBE.
     }
 }
 
@@ -1806,6 +1838,16 @@ Hart<URV>::execAddi(const DecodedInst* di)
 
   if (hintOps_ and di->op0() == 0)
     {
+      // The snapshot and stop HINTs end the step here but retire (see
+      // logStop): count them in the basic blocks like other retired
+      // instructions.
+      unsigned rs1 = di->op1();
+      if (bbFile_ and (rs1 == 29 or rs1 == 31 or (rs1 == 30 and not criticalErrorStep_)))
+        {
+          countBasicBlocks(bbPrevIsBranch_, di->physAddress());
+          bbPrevIsBranch_ = false;
+        }
+
       switch (di->op1())
         {
           case 31: throw CoreException(CoreException::Snapshot, "Taking snapshot from HINT.");
@@ -2040,7 +2082,7 @@ template <typename URV>
 ExceptionCause
 Hart<URV>::determineLoadException(uint64_t& addr1, uint64_t& addr2, uint64_t& gaddr1,
                                   uint64_t& gaddr2, unsigned ldSize, bool hyper,
-                                  bool amo, unsigned elemIx, bool moreFields)
+                                  bool amo, bool isLr, unsigned elemIx, bool moreFields)
 {
   // NOLINTNEXTLINE(modernize-use-auto)
   uint64_t va1 = URV(addr1); // Virtual address. Truncate to 32-bits in 32-bit mode.
@@ -2059,6 +2101,7 @@ Hart<URV>::determineLoadException(uint64_t& addr1, uint64_t& addr2, uint64_t& ga
 
   auto [pm, virt] = effLdStMode(hyper);
 
+  uint64_t unmaskedVa = va1;
   ldStFaultAddr_ = addr1 = gaddr1 = va1 = applyPointerMask(va1, true, hyper);
   addr2 = gaddr2 = va2 = va1;
 
@@ -2067,7 +2110,8 @@ Hart<URV>::determineLoadException(uint64_t& addr1, uint64_t& addr2, uint64_t& ga
     {
       if (misalHasPriority_ and not misalDataOk_)
 	return ExceptionCause::LOAD_ADDR_MISAL;
-      va2 = (va1 + ldSize - 1) & ~alignMask;
+      // Pointer masking applies to each part of a misaligned access separately.
+      va2 = applyPointerMask(URV((unmaskedVa + ldSize - 1) & ~alignMask), true, hyper);  // Wrap at 2^XLEN.
     }
 
   setMemProtAccIsFetch(false);
@@ -2077,7 +2121,11 @@ Hart<URV>::determineLoadException(uint64_t& addr1, uint64_t& addr2, uint64_t& ga
   // True if a misaligned access is within a misaligned atomicity granule.
   bool inMag = false;
 
-  auto checkPa = [this, pm, ldSize, misal, amo, va1, va2, &inMag] (uint64_t va, uint64_t& pa, Pma& pma, bool lower) -> EC {
+  // Page-based memory type of each part (a misaligned access may cross into a page
+  // with a different PBMT).
+  auto pbmt1 = VirtMem::Pbmt::None, pbmt2 = VirtMem::Pbmt::None;
+
+  auto checkPa = [this, pm, ldSize, misal, amo, isLr, va1, va2, &inMag, &pbmt1, &pbmt2] (uint64_t va, uint64_t& pa, Pma& pma, bool lower) -> EC {
     ldStFaultAddr_ = va;
 
     // A misaligned access is checked as a lower part that does not cross the alignment
@@ -2092,7 +2140,8 @@ Hart<URV>::determineLoadException(uint64_t& addr1, uint64_t& addr2, uint64_t& ga
       {
         auto pmp = pmpMgr_.accessPmp(pm, pa, size);
         if (not pmp.isRead()  or  (virtMem_.isExecForRead() and not pmp.isExec()))
-          return EC::LOAD_ACC_FAULT;
+          if (not exemptedDebugModeDataAcc(pa))
+            return EC::LOAD_ACC_FAULT;
       }
 
     if (steeEnabled_)
@@ -2107,16 +2156,16 @@ Hart<URV>::determineLoadException(uint64_t& addr1, uint64_t& addr2, uint64_t& ga
       }
 
     pma = accessPma(pa);
-    pma = overridePmaWithPbmt(pma, virtMem_.lastEffectivePbmt());
+    pma = overridePmaWithPbmt(pma, lower ? pbmt1 : pbmt2);
     if (not pma.isRead() or (virtMem_.isExecForRead() and not pma.isExec()))
-      return EC::LOAD_ACC_FAULT;
+      if (not exemptedDebugModeDataAcc(pa))
+        return EC::LOAD_ACC_FAULT;
 
     if (misal)
       {
-        bool ok = pma.isMisalignedOk();
+        bool ok = (amo or isLr) ? false : pma.isMisalignedOk();
         if (amo)
           {
-            ok = false;
             if (auto mag = pma.misalAtomicGranule(); mag)
               {
                 auto mask = ~uint64_t(mag - 1);
@@ -2144,6 +2193,7 @@ Hart<URV>::determineLoadException(uint64_t& addr1, uint64_t& addr2, uint64_t& ga
           return cause;
         }
     }
+  pbmt1 = pbmt2 = virtMem_.lastEffectivePbmt();
 
   gaddr2 = gaddr1;
   addr2 = addr1;
@@ -2171,7 +2221,7 @@ Hart<URV>::determineLoadException(uint64_t& addr1, uint64_t& addr2, uint64_t& ga
           return cause;
 
       bool cross = virtMem_.pageNumber(va1) != virtMem_.pageNumber(va2);
-      addr2 = (pa1 + (ldSize - 1)) & ~alignMask;
+      addr2 = translate ? (pa1 + (ldSize - 1)) & ~alignMask : va2;
 
       if (cross and translate)
         {
@@ -2182,6 +2232,7 @@ Hart<URV>::determineLoadException(uint64_t& addr1, uint64_t& addr2, uint64_t& ga
               gaddr1 = gaddr2;  // We report faulting GPA in gaddr.
               return cause;
             }
+          pbmt2 = virtMem_.lastEffectivePbmt();
         }
 
       if (inSeqnMisaligned_)
@@ -2194,6 +2245,22 @@ Hart<URV>::determineLoadException(uint64_t& addr1, uint64_t& addr2, uint64_t& ga
             return cause;
           if (auto cause = checkPa(va2, addr2, ldStPma2_, false); cause != EC::NONE)
             return cause;
+        }
+
+      // Optionally take an address-misaligned exception if the access crosses pages of
+      // different cacheability or if a non-cacheable access crosses a cache line.
+      if (misalOnCacheabilityCross_ and cross and
+          ldStPma1_.isCacheable() != ldStPma2_.isCacheable())
+        {
+          ldStFaultAddr_ = va1;
+          return EC::LOAD_ADDR_MISAL;
+        }
+      if (misalOnNcLineCross_ and
+          (ldStPma1_.isCacheable() == false or ldStPma2_.isCacheable() == false) and
+          (cross or cacheLineNum(pa1) != cacheLineNum(pa1 + ldSize - 1)))
+        {
+          ldStFaultAddr_ = va1;
+          return EC::LOAD_ADDR_MISAL;
         }
 
       if (not cross)
@@ -2426,6 +2493,14 @@ Hart<URV>::deviceRead(uint64_t pa, unsigned size, uint64_t& val)
       return;
     }
 
+  if (isIntGenAddr(pa))
+    {
+      // Only the version register reads as non-zero (version 1.1).
+      if (pa - intGenBase_ == intGenVersionOffset_)
+        val = 0x00010001;
+      return;
+    }
+
   if (isPciAddr(pa))
     {
       switch (size)
@@ -2513,6 +2588,12 @@ Hart<URV>::deviceWrite(uint64_t pa, STORE_TYPE storeVal)
       return;
     }
 
+  if (isIntGenAddr(pa))
+    {
+      intGenWrite(pa, storeVal);
+      return;
+    }
+
   if (isPciAddr(pa))
     {
       pci_->access<STORE_TYPE>(pa, storeVal, true);
@@ -2583,6 +2664,12 @@ Hart<URV>::readForLoad([[maybe_unused]] const DecodedInst* di, uint64_t virtAddr
 	}
       if (isDeviceAddr(addr1))
 	{
+          // Fault where Sail's interrupt generator does.
+          if (isIntGenAddr(addr1) and not intGenAccessOk(addr1, sizeof(ULT)))
+            {
+              initiateLoadException(di, ExceptionCause::LOAD_ACC_FAULT, ldStFaultAddr_);
+              return false;
+            }
 	  uint64_t dv = 0;
 	  deviceRead(addr1, sizeof(ULT), dv);
 	  uval = dv;
@@ -2602,11 +2689,18 @@ Hart<URV>::readForLoad([[maybe_unused]] const DecodedInst* di, uint64_t virtAddr
 	dumpInitState("load", virtAddr + ldStSize_, addr2 + ldStSize_);
     }
 
+  // addr2 differs from addr1 only for a page crosser: a misaligned access may also cross
+  // into the next line of the page.
+  uint64_t lastAddr = addr1 == addr2 ? addr1 + sizeof(ULT) - 1 : addr2;
   if (dataLineTrace_)
-    memory_.traceDataLine(virtAddr, addr1);
+    {
+      memory_.traceDataLine(virtAddr, addr1);
+      if (memory_.getLineNumber(lastAddr) != memory_.getLineNumber(addr1))
+        memory_.traceDataLine(virtAddr + sizeof(ULT) - 1, lastAddr);
+    }
 
   if (traceCacheOn_)
-    traceCache(virtAddr, addr1, addr2, true, false, false, false, false);
+    traceCache(virtAddr, addr1, lastAddr, true, false, false, false, false);
 
   // Check for load-data-trigger.
   if (hasActiveTrigger())
@@ -2771,14 +2865,26 @@ Hart<URV>::store(const DecodedInst* di, URV virtAddr, STORE_TYPE storeVal,
         return false;
     }
 
-  // Determine if a store exception is possible. Determine sore exception will do address
+  // Determine if a store exception is possible. Determine store exception will do address
   // translation and change pa1/pa2 to physical addresses. Ga1/ga2 are the guest addresses
   // for 2-stage address translation.
   uint64_t pa1 = virtAddr, pa2 = virtAddr;
   uint64_t ga1 = virtAddr, ga2 = virtAddr;
-  ExceptionCause cause = determineStoreException(pa1, pa2, ga1, ga2, ldStSize_, hyperLs_, di->isAmo());
+  ExceptionCause cause = determineStoreException(pa1, pa2, ga1, ga2, ldStSize_, hyperLs_,
+                                                 di->isAmo(), di->isSc());
   ldStPhysAddr1_ = pa1;
   ldStPhysAddr2_ = pa2;
+
+  // Fault where Sail's interrupt generator does.
+  if (cause == ExceptionCause::NONE and isIntGenAddr(pa1) and
+      not (intGenAccessOk(pa1, sizeof(STORE_TYPE)) and intGenWriteOk(pa1, uint32_t(storeVal))))
+    cause = ExceptionCause::STORE_ACC_FAULT;
+
+  // A device (e.g. CLINT) is written with a single access at pa1. A misaligned store to a
+  // device that crosses a page boundary cannot be performed that way: raise an access
+  // fault, which the spec allows for misaligned accesses.
+  if (cause == ExceptionCause::NONE and pa1 != pa2 and isDeviceAddr(pa1))
+    cause = ExceptionCause::STORE_ACC_FAULT;
 
   if (cause != ExceptionCause::NONE)
     {
@@ -2788,6 +2894,28 @@ Hart<URV>::store(const DecodedInst* di, URV virtAddr, STORE_TYPE storeVal,
 
   return writeForStore<STORE_TYPE>(virtAddr, pa1, pa2, storeVal);
 #endif
+}
+
+
+template <typename URV>
+template <typename STORE_TYPE>
+bool
+Hart<URV>::pairStoreTriggerTripped(const DecodedInst* di, URV addr, STORE_TYPE lowVal,
+                                   STORE_TYPE highVal)
+{
+  if (not hasActiveTrigger())
+    return false;
+
+  bool hyper = di->isHypervisor();
+  unsigned size = sizeof(STORE_TYPE);
+  bool isLd = false;  // Not a load.
+  auto timing = TriggerTiming::Before;
+
+  ldStAddrTriggerHit(applyPointerMask(addr, false, hyper), size, timing, isLd);
+  ldStDataTriggerHit(lowVal, size, timing, isLd);
+  ldStAddrTriggerHit(applyPointerMask(addr + size, false, hyper), size, timing, isLd);
+  ldStDataTriggerHit(highVal, size, timing, isLd);
+  return breakpOrEnterDebugTripped();
 }
 
 
@@ -2829,8 +2957,15 @@ Hart<URV>::writeForStore(uint64_t virtAddr, uint64_t pa1, uint64_t pa2, STORE_TY
       return true;
     }
 
+  // pa2 differs from pa1 only for a page crosser: a misaligned access may also cross into
+  // the next line of the page.
+  uint64_t lastPa = pa1 == pa2 ? pa1 + sizeof(storeVal) - 1 : pa2;
   if (dataLineTrace_)
-    memory_.traceDataLine(virtAddr, pa1, true /*write*/);
+    {
+      memory_.traceDataLine(virtAddr, pa1, true /*write*/);
+      if (memory_.getLineNumber(lastPa) != memory_.getLineNumber(pa1))
+        memory_.traceDataLine(virtAddr + sizeof(storeVal) - 1, lastPa, true /*write*/);
+    }
 
   if (ooo_)
     {
@@ -2864,7 +2999,7 @@ Hart<URV>::writeForStore(uint64_t virtAddr, uint64_t pa1, uint64_t pa2, STORE_TY
   ldStData_ = temp;
 
   if (traceCacheOn_)
-    traceCache(virtAddr, pa1, pa2, false, true, false, false, false);
+    traceCache(virtAddr, pa1, lastPa, false, true, false, false, false);
 
   return true;
 }
@@ -2924,6 +3059,53 @@ Hart<URV>::processClintRead(uint64_t addr, unsigned size, uint64_t& val)
 
 
 template <typename URV>
+bool
+Hart<URV>::intGenAccessOk(uint64_t addr, unsigned size) const
+{
+  if (size != 4 or (addr & 3) != 0)
+    return false;
+  uint64_t offset = addr - intGenBase_;
+  return (offset == intGenVersionOffset_ or offset == intGenPlatformOffset_ or
+          (offset == intGenGuestOffset_ and isRvh()));
+}
+
+
+template <typename URV>
+bool
+Hart<URV>::intGenWriteOk(uint64_t addr, uint32_t value) const
+{
+  // Bit 31 is the level to drive. The other bits select what to drive.
+  uint32_t select = value & 0x7fffffff;
+  uint64_t offset = addr - intGenBase_;
+  if (offset == intGenPlatformOffset_)
+    return (select & ~intGenPlatformSelect_) == 0;
+  if (offset == intGenGuestOffset_)
+    return select != 0 and select <= csRegs_.guestInterruptCount();  // Guest number.
+  return true;  // Writes to the version register are ignored.
+}
+
+
+template <typename URV>
+void
+Hart<URV>::intGenWrite(uint64_t addr, uint32_t value)
+{
+  bool level = value >> 31;
+  uint32_t select = value & 0x7fffffff;
+  uint64_t offset = addr - intGenBase_;
+
+  if (offset == intGenPlatformOffset_)
+    {
+      URV pins = csRegs_.intGenPins();
+      pins = level ? (pins | select) : (pins & ~URV(select));
+      // Bits for interrupts the platform does not have read as zero.
+      csRegs_.setIntGenPins(pins & csRegs_.findCsr(CsrNumber::MIP)->getPokeMask());
+    }
+  else if (offset == intGenGuestOffset_)
+    setHgeipBit(select, level);
+}
+
+
+template <typename URV>
 void
 Hart<URV>::processClintWrite(uint64_t addr, unsigned stSize, URV& storeVal)
 {
@@ -2963,6 +3145,7 @@ Hart<URV>::processClintWrite(uint64_t addr, unsigned stSize, URV& storeVal)
         else
           return; // Misaligned 8-byte write
       }
+      markTimerStale();  // mtime store may lower time_ below a comparator.
     }
   else if (addr >= aclintMtimeCmpStart_ and addr < aclintMtimeCmpEnd_)
     {
@@ -3068,10 +3251,10 @@ Hart<URV>::readInst(uint64_t va, uint64_t& pa, uint32_t& inst)
 {
   inst = 0;
   pa = va;
-  bool translate = isRvs() and privMode_ != PrivilegeMode::Machine;
+  bool translate = isRvs() and not mPriv();
 
   if (translate)
-    if (virtMem_.transAddrNoUpdate(va, privMode_, virtMode_, false, false, true, pa) != ExceptionCause::NONE)
+    if (virtMem_.transAddrNoUpdate(va, privilegeMode(), virtMode(), false, false, true, pa) != ExceptionCause::NONE)
       return false;
 
   if (not pmaMgr_.accessPma(pa).isExec())
@@ -3088,7 +3271,7 @@ Hart<URV>::readInst(uint64_t va, uint64_t& pa, uint32_t& inst)
   uint16_t high = 0;
   uint64_t va2 = va + 2, pa2 = pa + 2;
   if (translate and memory_.getPageIx(va) != memory_.getPageIx(va2))
-    if (virtMem_.transAddrNoUpdate(va2, privMode_, virtMode_, false, false, true, pa2) != ExceptionCause::NONE)
+    if (virtMem_.transAddrNoUpdate(va2, privilegeMode(), virtMode(), false, false, true, pa2) != ExceptionCause::NONE)
       {
 	inst = 0;
 	return false;
@@ -3135,10 +3318,10 @@ Hart<URV>::fetchInstNoTrap(uint64_t& va, uint64_t& pa, [[maybe_unused]] uint64_t
   uint64_t steePhysAddr = 0;
   pa = pa2 = steePhysAddr = va;
   gpa = 0;
-  if (isRvs() and privMode_ != PrivilegeMode::Machine)
+  if (isRvs() and not mPriv())
     {
       gpa = va;
-      auto cause = virtMem_.translateForFetch(va, privMode_, virtMode_, gpa, pa);
+      auto cause = virtMem_.translateForFetch(va, privilegeMode(), virtMode(), gpa, pa);
       if (cause != ExceptionCause::NONE)
 	return cause;
       steePhysAddr = pa;
@@ -3147,12 +3330,10 @@ Hart<URV>::fetchInstNoTrap(uint64_t& va, uint64_t& pa, [[maybe_unused]] uint64_t
   if (va & 1)
     return ExceptionCause::INST_ADDR_MISAL;
 
-  if (pmpEnabled_)
-    {
-      auto pmp = pmpMgr_.accessPmp(privMode_, pa, 2);
-      if (not pmp.isExec())
-	return ExceptionCause::INST_ACC_FAULT;
-    }
+  // Check PMP and trap on missing exec permission unless in debug mode program buffer.
+  if (pmpEnabled_ and not pmpMgr_.accessPmp(privilegeMode(), pa, 2).isExec())
+    if (not exemptedDebugModeFetch(pa))
+      return ExceptionCause::INST_ACC_FAULT;
 
   if (steeEnabled_)
     {
@@ -3168,9 +3349,11 @@ Hart<URV>::fetchInstNoTrap(uint64_t& va, uint64_t& pa, [[maybe_unused]] uint64_t
       pa = stee_.clearSecureBits(pa);
     }
 
+  // Check PMA and trap on missing exec permission unless in debug mode program buffer.
   auto pma = pmaMgr_.accessPma(pa);
   if (not pma.isExec())
-    return ExceptionCause::INST_ACC_FAULT;
+    if (not exemptedDebugModeFetch(pa))
+      return ExceptionCause::INST_ACC_FAULT;
 
   bool wordAligned = (pa & 3) == 0;
   bool umfc = mcm_ and fetchCache_;   // Use MCM fetch cache.
@@ -3191,7 +3374,8 @@ Hart<URV>::fetchInstNoTrap(uint64_t& va, uint64_t& pa, [[maybe_unused]] uint64_t
       if (traceCacheOn_)
         traceCache(va, pa, pa, false, false, true, false, false);
 
-      if (isCompressedInst(inst))
+      // Without Zca (IALIGN = 32) every instruction is 32 bits long.
+      if (isRvzca() and isCompressedInst(inst))
 	inst = (inst << 16) >> 16;
       return ExceptionCause::NONE;
     }
@@ -3207,21 +3391,25 @@ Hart<URV>::fetchInstNoTrap(uint64_t& va, uint64_t& pa, [[maybe_unused]] uint64_t
   if (initStateFile_)
     dumpInitState("fetch", va, pa);
   inst = half;
-  if (isCompressedInst(inst))
+  if (isRvzca() and isCompressedInst(inst))
     {
       if (traceCacheOn_)
         traceCache(va, pa, pa, false, false, true, false, false);
       return ExceptionCause::NONE;
     }
 
-  // If we cross page boundary, translate address of other page.
-  pa2 = steePhysAddr + 2;
+  // If we cross page boundary, translate address of other page. Addresses wrap around
+  // at 2^XLEN: without translation, the upper half of an instruction at the top of the
+  // address space is at address 0.
+  auto va2 = uint64_t(URV(va + 2));
+  bool translate = isRvs() and not mPriv();
+  pa2 = translate ? steePhysAddr + 2 : va2;
   gpa = pa2;
   auto pi = memory_.getPageIx(pa);
   auto pi2 = memory_.getPageIx(pa2);
-  if (pi != pi2 and isRvs() and privMode_ != PrivilegeMode::Machine)
+  if (pi != pi2 and translate)
     {
-      auto cause = virtMem_.translateForFetch(va + 2, privMode_, virtMode_, gpa, pa2);
+      auto cause = virtMem_.translateForFetch(va2, privilegeMode(), virtMode(), gpa, pa2);
       if (cause != ExceptionCause::NONE)
         {
           va += 2;  // To report faulting portion of fetch.
@@ -3229,11 +3417,14 @@ Hart<URV>::fetchInstNoTrap(uint64_t& va, uint64_t& pa, [[maybe_unused]] uint64_t
         }
     }
 
-  if (pmpEnabled_ and not pmpMgr_.accessPmp(privMode_, pa2, 2).isExec())
-    {
-      va += 2; // To report faulting portion of fetch.
-      return ExceptionCause::INST_ACC_FAULT;
-    }
+  // Check PMP and trap on missing exec permission unless in debug mode program buffer.
+  if (pmpEnabled_ and not pmpMgr_.accessPmp(privilegeMode(), pa2, 2).isExec())
+    if (not exemptedDebugModeFetch(pa2))
+      {
+        va += 2; // To report faulting portion of fetch.
+        return ExceptionCause::INST_ACC_FAULT;
+      }
+
   if (steeEnabled_)
     {
       if (not stee_.isValidAddress(pa2))
@@ -3253,10 +3444,11 @@ Hart<URV>::fetchInstNoTrap(uint64_t& va, uint64_t& pa, [[maybe_unused]] uint64_t
 
   auto pma2 = pmaMgr_.accessPma(pa2);
   if (not pma2.isExec())
-    {
-      va += 2;  // To report faulting portion of fetch.
-      return ExceptionCause::INST_ACC_FAULT;
-    }
+    if (not exemptedDebugModeFetch(pa2))
+      {
+        va += 2;  // To report faulting portion of fetch.
+        return ExceptionCause::INST_ACC_FAULT;
+      }
 
   uint16_t upperHalf = 0;
   if (not memory_.readInst(pa2, upperHalf))
@@ -3298,6 +3490,9 @@ Hart<URV>::fetchInst(URV virtAddr, uint64_t& physAddr, uint32_t& inst)
         initiateException(cause, virtAddr, va, gPhysAddr);
       return false;
     }
+  // physAddr2 is the upper half's only for a 32-bit instruction fetched in halves.
+  bool split = (physAddr & 3) and not isCompressedInst(inst);
+  fetchPhysAddr2_ = split ? physAddr2 : physAddr;
   return true;
 }
 
@@ -3310,7 +3505,7 @@ Hart<URV>::illegalInst(const DecodedInst* di)
     return;
 
   uint32_t inst = di->inst();
-  if (isCompressedInst(inst))
+  if (isRvzca() and isCompressedInst(inst))
     inst = inst & 0xffff;
 
   URV info = clearMtvalOnIllInst_ ? 0 : inst;
@@ -3326,7 +3521,7 @@ Hart<URV>::virtualInst(const DecodedInst* di)
     return;
 
   uint32_t inst = di->inst();
-  if (isCompressedInst(inst))
+  if (isRvzca() and isCompressedInst(inst))
     inst = inst & 0xffff;
 
   initiateException(ExceptionCause::VIRT_INST, currPc_, inst);
@@ -3353,15 +3548,22 @@ Hart<URV>::initiateInterrupt(InterruptCause cause, PrivilegeMode nextMode,
   bool interrupt = true;
   URV info = 0;  // This goes into mtval.
 
-  // Remap the cause to non-VS cause (e.g. VSTIME becomes STIME) if the interrupt was
-  // delegated as opposed to injected by hvictl.
+  // A VS-level interrupt delegated to VS-mode, as opposed to one injected by hvictl,
+  // reaches VS-mode with its S-level cause (e.g. VSTIME becomes STIME). With AIA the
+  // cause comes from vstopi, which gives the S-level one. initiateTrap takes the
+  // VS-level cause, and gives the S-level one only to a trap it takes into VS-mode.
   using IC = InterruptCause;
   URV causeNum = URV(cause);
-  if (nextVirt and (cause == IC::VS_EXTERNAL or cause == IC::VS_TIMER or
-                    cause == IC::VS_SOFTWARE) and not hvi)
-      causeNum--;
+  bool vsLevel = false;
+  if (nextVirt and not hvi)
+    {
+      if (cause == IC::S_EXTERNAL or cause == IC::S_TIMER or cause == IC::S_SOFTWARE)
+        causeNum++;
+      vsLevel = (causeNum == URV(IC::VS_EXTERNAL) or causeNum == URV(IC::VS_TIMER) or
+                 causeNum == URV(IC::VS_SOFTWARE));
+    }
 
-  initiateTrap(nullptr, interrupt, causeNum, nextMode, nextVirt, pc, info);
+  initiateTrap(nullptr, interrupt, causeNum, nextMode, nextVirt, pc, info, 0, vsLevel);
 
   if (not enableCounters_ or not hasActivePerfCounter())
     return;
@@ -3431,7 +3633,7 @@ Hart<URV>::initiateException(ExceptionCause cause, URV pc, URV info, uint64_t in
   bool nextVirt = false;
 
   // But they can be delegated to supervisor.
-  if (isRvs() and privMode_ != PM::Machine)
+  if (isRvs() and not mPriv())
     {
       URV delegVal = peekCsr(CsrNumber::MEDELEG);
       if (delegVal & (URV(1) << URV(cause)))
@@ -3440,7 +3642,7 @@ Hart<URV>::initiateException(ExceptionCause cause, URV pc, URV info, uint64_t in
 
           // In hypervisor, traps can be further delegated to virtual supervisor (VS)
           // except for guest page faults
-          if (isRvh() and virtMode_)
+          if (isRvh() and virtMode())
             {
               delegVal = peekCsr(CsrNumber::HEDELEG);
               if (delegVal & (URV(1) << URV(cause)))
@@ -3522,7 +3724,7 @@ isGpaTrap(unsigned causeCode)
 template <typename URV>
 uint32_t
 Hart<URV>::createTrapInst(const DecodedInst* di, bool interrupt, unsigned causeCode,
-                          URV info, uint64_t info2) const
+                          URV info, uint64_t /*info2*/) const
 {
   using EC = ExceptionCause;
 
@@ -3547,13 +3749,28 @@ Hart<URV>::createTrapInst(const DecodedInst* di, bool interrupt, unsigned causeC
       break;
     }
 
+  // Standard transformations are defined only for exceptions arising from explicit memory
+  // accesses: an access fault on a PTE read or A/D update of the page table walk is not one.
+  if ((cause == EC::LOAD_ACC_FAULT or cause == EC::STORE_ACC_FAULT) and
+      virtMem_.implicitAccessFault())
+    return 0;
+
   // Implicit accesses for VS-stage address translation generate a pseudocode.
   if (isGpaTrap(causeCode))
     {
       bool s1ImplicitWrite = false;
-      // FIXME: info2 should be checked non-zero first
-      if (virtMem_.s1ImplAccTrap(s1ImplicitWrite) and info2)
+      if (virtMem_.s1ImplAccTrap(s1ImplicitWrite))
         {
+#if 0
+          // This is allowed but is not mandatory.
+
+          // Implicit access: a standard transformation is never allowed. Use the
+          // pseudoinstruction only if a nonzero value goes to MTVAL2/HTVAL (GPA >> 2),
+          // otherwise write zero.
+          if ((info2 >> 2) == 0)
+            return 0;
+#endif
+
           /// From Table 8.12 of privileged spec.
           if constexpr (sizeof(URV) == 4)
             return 0x2000 | (uint32_t(s1ImplicitWrite) << 5);
@@ -3574,7 +3791,12 @@ Hart<URV>::createTrapInst(const DecodedInst* di, bool interrupt, unsigned causeC
   if (di->isZalasr())
     return 0;
 
-  // Spec does not specify how shadow stack instructions should be handled.
+  // Spec does not specify how shadow stack instructions should be handled. A MOP that traps
+  // on a memory access is executing as a shadow stack instruction (xSSE is evaluated at
+  // execution). Do not rely on the shadow-stack flag recorded in the decoded instruction:
+  // it reflects the mode in which the (possibly cached) instruction was first decoded.
+  if (di->isMop())
+    return 0;
   if (di->isSspush() or di->isCsspush() or di->isSspopchk() or di->isCsspopchk() or
       di->instId() == InstId::ssamoswap_w or di->instId() == InstId::ssamoswap_d)
     return 0;
@@ -3613,12 +3835,27 @@ Hart<URV>::createTrapInst(const DecodedInst* di, bool interrupt, unsigned causeC
   // Set address offset field for misaligned exceptions. For a page crossing access the
   // max offset would be 7 (load double-word).
   uncompressed &= ~(uint32_t(0x1f) << 15);
+  URV offset = 0;
+  if constexpr (sizeof(URV) == 4)
+    {
+      // Zilsd ld/sd are two 32-bit accesses: ldStAddr_ is the address of the last access
+      // attempted, or stale if the instruction took a misaligned exception before any
+      // access. The offset is that of the second word (4) or zero.
+      if (di->instId() == InstId::ld or di->instId() == InstId::sd)
+        {
+          uncompressed |= zilsdAddrOffset_ << 15;
+          return uncompressed;
+        }
+    }
   URV base = applyPointerMask(ldStAddr_, di->isLoad(), hyperLs_);
-  URV offset = info - base;
+  offset = info - base;
   if (offset > 7)
     {
-      std::cerr << "Error: Hart::createTrapInst: Larger than 7 offset: " << offset << '\n';
+      // With pointer masking the upper (tag) bits of the two parts of a page crossing
+      // access may differ; the offset is in the low bits.
       offset = offset & 0x1f;
+      if (offset > 7)
+        std::cerr << "Error: Hart::createTrapInst: Larger than 7 offset: " << offset << '\n';
     }
   uncompressed |= (offset) << 15;
   return uncompressed;
@@ -3630,14 +3867,46 @@ void
 Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
                         URV cause,
                         PrivilegeMode nextMode, bool nextVirt,
-                        URV pcToSave, URV info, uint64_t info2)
+                        URV pcToSave, URV info, uint64_t info2, bool vsLevel)
 {
   if (cancelLrOnTrap_)
     cancelLr(CancelLrCause::TRAP);
 
+  bbPrevIsBranch_ = true;  // The handler starts a basic block.
+
   using PM = PrivilegeMode;
-  PM origMode = privMode_;
-  bool origVirtMode = virtMode_;
+  using EC = ExceptionCause;
+  PM origMode = privilegeMode();
+  bool origVirtMode = virtMode();
+
+  // Ssdbltrp: a trap into S-mode while SDT is already 1 is an unexpected trap. It is
+  // delivered into M-mode as a double-trap exception (supervisor.adoc sstatus_sdt_trap):
+  // every register except mcause and mtval2 gets what the unexpected trap would have
+  // written if it was taken into M-mode, mtval2 gets what it would have written to mcause
+  // (the M-level cause of a VS-level interrupt), and mcause is 16. Retarget the trap to
+  // M-mode and take the normal path, which writes mcause and mtval2 accordingly. The
+  // original cause is still used for the other trap state (mtinst, GVA, CTR); triggers
+  // match the trap as delivered. For a trap into VS-mode, the SDT bit is that of
+  // vsstatus (hypervisor.adoc vsstatus_sdt_op); it reads zero when henvcfg.DTE is zero.
+  bool doubleTrap = false;
+  URV doubleTrapCause = 0;  // What the unexpected trap would have written to mcause.
+  bool sdt = nextVirt ? vsstatus_.bits_.SDT : mstatus_.bits_.SDT;
+  if (isRvssdbltrp() and nextMode == PM::Supervisor and sdt)
+    {
+      doubleTrap = true;
+      doubleTrapCause = cause;
+      if (interrupt)
+        doubleTrapCause |= URV(1) << (mxlen_ - 1);
+      nextMode = PM::Machine;
+      nextVirt = false;
+    }
+
+  if (vsLevel and nextVirt)
+    cause--;
+
+  // The trap as delivered: a double trap is an exception.
+  bool trapInterrupt = interrupt and not doubleTrap;
+  URV trapCause = doubleTrap ? URV(EC::DOUBLE_TRAP) : cause;
 
   if (isRvsmdbltrp())
     {
@@ -3649,60 +3918,17 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
         {
           if (isRvsmrnmi() and nmie)
             {
-              // Smctr: pass this trap's real (interrupt, cause) through so initiateNmi's
-              // own CTR recording/freeze-arming hook (added for this same finding) can
-              // correctly classify/qualify this escalated transfer -- it is not recorded
-              // or freeze-evaluated here because we return immediately below.
-              initiateNmi(cause, pcToSave, /*isDoubleTrap=*/true, interrupt);
+              // A double trap that is itself unexpected is reported as the double-trap
+              // exception (mncause = 16), the value it would have written to mcause.
+              initiateNmi(trapCause, pcToSave, /*isDoubleTrap=*/true, trapInterrupt);
               return;
             }
-          throw CoreException(CoreException::Stop,
-                              "Core entered critical-error state due to an unexpected trap", 3);
+          enterCriticalError(pcToSave);
+          return;
         }
 
       if (nextMode == PM::Machine)
         mstatus_.bits_.MDT = 1;
-    }
-
-  // Ssdbltrp: if trapping to Supervisor mode while SDT is already set, escalate
-  // to M-mode as a double-trap exception (supervisor.adoc §sstatus_sdt_trap).
-  // Must be done before writing S-mode EPC/CAUSE/TVAL registers.
-  if (isRvssdbltrp() and nextMode == PM::Supervisor and not nextVirt and mstatus_.bits_.SDT)
-    {
-      // mtval2 gets what the unexpected trap would have written to mcause, including
-      // the interrupt bit (supervisor.adoc "Double Trap Control in sstatus Register").
-      URV origCause = cause;
-      if (interrupt)
-        origCause |= URV(1) << (mxlen_ - 1);
-
-      // Build M-mode trap state inline (same pattern as aclicSaveContext Ssdbltrp path).
-      mstatus_.bits_.MPP  = unsigned(origMode);
-      mstatus_.bits_.MPIE = mstatus_.bits_.MIE;
-      mstatus_.bits_.MIE  = 0;
-      if (isRvsmdbltrp())
-        mstatus_.bits_.MDT = 1;
-      writeMstatus();
-
-      if (not csRegs_.write(CsrNumber::MEPC, PM::Machine, pcToSave & ~(URV(1))))
-        assert(0 and "Failed to write MEPC in Ssdbltrp double-trap escalation");
-
-      using EC2 = ExceptionCause;
-      if (not csRegs_.write(CsrNumber::MCAUSE, PM::Machine, URV(EC2::DOUBLE_TRAP)))
-        assert(0 and "Failed to write MCAUSE in Ssdbltrp double-trap escalation");
-
-      // mtval gets the unexpected trap's tval, as if it were taken into M-mode.
-      URV tval = (clearMtvalOnEgs_ and egsConstraint_) ? 0 : info;
-      if (not csRegs_.write(CsrNumber::MTVAL, PM::Machine, tval))
-        assert(0 and "Failed to write MTVAL in Ssdbltrp double-trap escalation");
-
-      pokeCsr(CsrNumber::MTVAL2, origCause);  // original cause → mtval2
-
-      privMode_ = PM::Machine;
-      URV tvec2 = 0;
-      if (not csRegs_.read(CsrNumber::MTVEC, PM::Machine, tvec2))
-        assert(0 and "Failed to read MTVEC in Ssdbltrp double-trap escalation");
-      setPc((tvec2 >> 2) << 2);
-      return;
     }
 
   // With MPRV and MPP=M the access is untranslated even if MPV=1.
@@ -3710,15 +3936,10 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
   bool dataVirt = hyperLs_ or (ldStVirt and ldStPm != PM::Machine);
 
   uint32_t tinst = isRvh()? createTrapInst(di, interrupt, cause, info, info2) : 0;
+  virtMem_.clearImplicitAccessFault();  // Consumed by createTrapInst.
 
   setPrivilegeMode(nextMode);
-  virtMode_ = nextVirt;
-
-  csRegs_.setVirtualMode(virtMode_);
-
-  // Enable/disable virtual mode for CSR read/writes
-  if (virtMode_ != origVirtMode)
-    setVirtualMode(virtMode_);
+  setVirtualMode(nextVirt);
 
   CsrNumber epcNum = CsrNumber::MEPC;
   CsrNumber causeNum = CsrNumber::MCAUSE;
@@ -3735,7 +3956,7 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
 
   // Save address of instruction that caused the exception or address
   // of interrupted instruction.
-  if (not csRegs_.write(epcNum, privMode_, pcToSave & ~(URV(1))))
+  if (not csRegs_.write(epcNum, privilegeMode(), pcToSave & ~(URV(1))))
     assert(0 and "Failed to write EPC register");
 
   // Effective cause for ACLIC (not including most sig bit).
@@ -3747,11 +3968,11 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
   //   - external interrupt -> minor interrupt identity (ACLIC source id)
   //   - major interrupt    -> two's complement of the negated major id
   // This matches the SIID field of xtopsi and the vtoffset used for vectoring.
-  if (interrupt and aclic_)
+  if (trapInterrupt and aclic_)
     {
       using enum RvExtension;
       bool mnip = extensionIsEnabled(Smnip) and aclic_->isMnipEnabled();
-      bool snip = extensionIsEnabled(Ssnip) and aclic_->isSnipEnabled() and not virtMode_;
+      bool snip = extensionIsEnabled(Ssnip) and aclic_->isSnipEnabled() and not virtMode();
       bool nipen = (nextMode == PM::Machine) ? mnip : snip;
       if (nipen)
         {
@@ -3767,10 +3988,10 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
     }
 
   // Determine trap cause: Set most sig bit for interrupts.
-  URV causeRegVal = excCode;
-  if (interrupt)
+  URV causeRegVal = doubleTrap ? trapCause : excCode;
+  if (trapInterrupt)
     causeRegVal |= URV(1) << (mxlen_ - 1);
-  if (not csRegs_.write(causeNum, privMode_, causeRegVal))
+  if (not csRegs_.write(causeNum, privilegeMode(), causeRegVal))
     assert(0 and "Failed to write CAUSE register");
   trapCause_ = causeRegVal;
 
@@ -3778,14 +3999,13 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
     info = 0;
 
   // Clear mtval on interrupts. Save synchronous exception info.
-  if (not csRegs_.write(tvalNum, privMode_, info))
+  if (not csRegs_.write(tvalNum, privilegeMode(), info))
     assert(0 and "Failed to write TVAL register");
 
   URV tval2 = 0;  // New values of MTVAL2/HTVAL CSR.
   if (isGpaTrap(cause))
     tval2 = info2 >> 2;
 
-  using EC = ExceptionCause;
   injectException_ = EC::NONE;
 
   bool gva = ( isRvh() and not interrupt and
@@ -3827,7 +4047,7 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
           curMisVal = (curMisVal & ~(URV(0x1FF) << 8))
                     | ((curThresh & URV(0x1FF)) << 8);
           csRegs_.poke(CsrNumber::MISTATUS, curMisVal);
-          if (interrupt)
+          if (trapInterrupt)
             {
               unsigned iprio = 0;
               unsigned srcId = aclic_->topInterrupt(true, &iprio);
@@ -3837,7 +4057,11 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
             }
         }
 
-      if (isRvh() and not csRegs_.write(CsrNumber::MTVAL2, privMode_, tval2))
+      // Double trap: mtval2 gets what the unexpected trap would have written to mcause.
+      if (doubleTrap)
+        tval2 = doubleTrapCause;
+      if ((isRvh() or doubleTrap) and
+          not csRegs_.write(CsrNumber::MTVAL2, privilegeMode(), tval2))
         assert(0 and "Failed to write MTVAL2 register");
       if (isRvh() and not csRegs_.write(CsrNumber::MTINST, PM::Machine, tinst))
 	assert(0 and "Failed to write MTINST register");
@@ -3860,20 +4084,24 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
   else if (nextMode == PM::Supervisor)
     {
       // Trap taken into S/HS or, if V is 1, into VS-mode.
-      MstatusFields<URV> msf(csRegs_.peekSstatus(virtMode_));
+      MstatusFields<URV> msf(csRegs_.peekSstatus(virtMode()));
       msf.bits_.SPP = unsigned(origMode);
       msf.bits_.SPIE = msf.bits_.SIE;
       msf.bits_.SIE = 0;
       if (isRvZicfilp())
         msf.bits_.SPELP = elp_;
-      if (not csRegs_.write(CsrNumber::SSTATUS, privMode_, msf.value_))
+      // Ssdbltrp: a trap into VS-mode sets vsstatus.SDT (not writable when
+      // henvcfg.DTE is zero). For HS-mode, mstatus.SDT is set below.
+      if (isRvssdbltrp() and virtMode())
+        msf.bits_.SDT = 1;
+      if (not csRegs_.write(CsrNumber::SSTATUS, privilegeMode(), msf.value_))
 	assert(0 and "Failed to write SSTATUS register");
 
       // Ssnip: on any trap to S-mode, save current sithreshold into sistatus.pithreshprio.
       // On interrupt traps, additionally update sithreshold to the IPRIO of the taken
       // interrupt. Same semantics as Smnip but for supervisor level.
       // pithreshprio occupies sistatus[16:8] (9 bits).
-      if (extensionIsEnabled(RvExtension::Ssnip) and aclic_ and aclic_->isSnipEnabled() and not virtMode_)
+      if (extensionIsEnabled(RvExtension::Ssnip) and aclic_ and aclic_->isSnipEnabled() and not virtMode())
         {
           URV curSisVal = 0, curThresh = 0;
           [[maybe_unused]] bool ok = false;
@@ -3894,7 +4122,7 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
             }
         }
 
-      if (not virtMode_)
+      if (not virtMode())
 	{
 	  // Trap taken into HS privilege.
 	  hstatus_.bits_.SPV = origVirtMode;  // Save virt mode.
@@ -3908,7 +4136,7 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
       updateCachedSstatus();
 
       // Ssdbltrp: set mstatus.SDT=1 on trap entry to Supervisor mode.
-      if (isRvssdbltrp() and not virtMode_)
+      if (isRvssdbltrp() and not virtMode())
         {
           mstatus_.bits_.SDT = 1;
           writeMstatus();
@@ -3919,20 +4147,20 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
 	  if (not csRegs_.write(CsrNumber::HSTATUS, PM::Machine, hstatus_.value_))
 	    assert(0 and "Failed to write HSTATUS register");
 
-	  if (not virtMode_) 	  // Update HTVAL/HTINST if trapping to HS mode.
+	  if (not virtMode()) 	  // Update HTVAL/HTINST if trapping to HS mode.
 	    {
-	      if (not csRegs_.write(CsrNumber::HTVAL, privMode_, tval2))
+	      if (not csRegs_.write(CsrNumber::HTVAL, privilegeMode(), tval2))
 		assert(0 and "Failed to write HTVAL register");
-	      if (not csRegs_.write(CsrNumber::HTINST, privMode_, tinst))
+	      if (not csRegs_.write(CsrNumber::HTINST, privilegeMode(), tinst))
 		assert(0 and "Failed to write HTINST register");
 	    }
 	}
 
       // Smctr/Ssctr: freeze CTR on an LCOFI interrupt or breakpoint exception trapping to
       // HS or VS mode, using sctrctl's LCOFIFRZ/BPFRZ for an HS target and vsctrctl's own
-      // (independent) copies for a VS target (smctr.adoc L495/L752). virtMode_ already
+      // (independent) copies for a VS target (smctr.adoc L495/L752). virtMode already
       // reads as the trap's TARGET virt state here (set earlier in this function, before
-      // this block), the same idiom the HSTATUS code above uses via "if (not virtMode_)"
+      // this block), the same idiom the HSTATUS code above uses via "if (not virtMode)"
       // to mean "trap landing in HS." A VS target is only meaningful when isRvh().
       //
       // Gated on (isRvsmctr() or isRvssctr()), not Ssctr alone: sctrctl/sctrdepth/
@@ -3945,25 +4173,25 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
       // SCTRCTL->MCTRCTL fallback) already treats that configuration as fully functional;
       // this HS/VS-target freeze block was the one site still gated on Ssctr exclusively,
       // silently breaking Freeze behavior for a Smctr-only hart.
-      if ((isRvsmctr() or isRvssctr()) and (not virtMode_ or isRvh()))
+      if ((isRvsmctr() or isRvssctr()) and (not virtMode() or isRvh()))
         {
           bool lcofi = interrupt and cause == unsigned(InterruptCause::LCOF);
           bool brk = not interrupt and cause == unsigned(EC::BREAKP);
-          if ((lcofi or brk) and ctrFreezeArmed(PM::Supervisor, virtMode_, lcofi))
+          if ((lcofi or brk) and ctrFreezeArmed(PM::Supervisor, virtMode(), lcofi))
             csRegs_.setCtrFrozen(true);
         }
     }
 
   // Set program counter to trap handler address.
   URV tvec = 0;
-  if (not csRegs_.read(tvecNum, privMode_, tvec))
+  if (not csRegs_.read(tvecNum, privilegeMode(), tvec))
     assert(0 and "Failed to read TVEC register");
 
   URV base = (tvec >> 2) << 2;  // Clear least sig 2 bits.
   auto tvecMode = TrapVectorMode(tvec & 0x3);
 
   auto nextPc = base;
-  if (interrupt and tvecMode == TrapVectorMode::Vectored)
+  if (trapInterrupt and tvecMode == TrapVectorMode::Vectored)
     nextPc = base + 4*cause;
 
   // Reset ELP.
@@ -3972,12 +4200,12 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
 
   // ACLIC support: Update trap handler PC if table vectored mode is on.
   if (tvecMode == TrapVectorMode::TableVectored and
-      not getTableVectoredTrapPc(base, interrupt, cause, origMode, nextMode, nextVirt,
+      not getTableVectoredTrapPc(base, trapInterrupt, trapCause, origMode, nextMode, nextVirt,
                                  pcToSave, nextPc))
     return;  // Double trap while fetching trap handler PC.
 
   // ACLIC support: Partially save context (regs a0 to 15) on stack.
-  if (interrupt and not aclicSaveContext(origMode, nextMode, pcToSave))
+  if (trapInterrupt and not aclicSaveContext(origMode, nextMode, pcToSave))
     return;  // Double trap while saving context.
 
   // If exception happened while in an NMI handler, we go to the NMI exception
@@ -3997,7 +4225,7 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
     ctrRecordTrapEntry(interrupt, origMode, origVirtMode, nextMode, nextVirt, pcToSave, nextPc);
 
   if (instFreq_)
-    accumulateTrapStats(false /*isNmi*/);
+    accumulateTrapStats(peekCsr(CsrNumber::MCAUSE));
 
   if (branchBuffer_.max_size() and not branchTraceFile_.empty())
     traceBranch(nullptr);
@@ -4005,11 +4233,11 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
   if (hasActiveTrigger())
     {
       bool fire = false, enterDebug = false;
-      if (interrupt)
-	fire = csRegs_.intTriggerHit(cause, origMode, origVirtMode, privMode_,
+      if (trapInterrupt)
+	fire = csRegs_.intTriggerHit(trapCause, origMode, origVirtMode, privilegeMode(),
 				     isBreakpInterruptEnabled(), enterDebug);
       else
-	fire = csRegs_.expTriggerHit(cause, origMode, origVirtMode, privMode_,
+	fire = csRegs_.expTriggerHit(trapCause, origMode, origVirtMode, privilegeMode(),
 				     isBreakpInterruptEnabled(), enterDebug);
 
       if (enterDebug)
@@ -4019,7 +4247,7 @@ Hart<URV>::initiateTrap(const DecodedInst* di, bool interrupt,
 	  // No action-0 trigger fires at the start of a breakpoint handler: the reentrancy
 	  // rules hold it off there (xIE is clear, or tcontrol.mte is, with medeleg[3]
 	  // read-only zero). That bounds the recursion through initiateException below.
-	  assert(interrupt or cause != URV(ExceptionCause::BREAKP));
+	  assert(trapInterrupt or trapCause != URV(ExceptionCause::BREAKP));
 	  bool prevZeroTval = zeroTvalBreakp_;
 	  zeroTvalBreakp_ = true;
 	  initiateException(ExceptionCause::BREAKP, pc_, 0, 0, di);
@@ -4167,15 +4395,12 @@ Hart<URV>::getTableVectoredTrapPc(URV base, bool interrupt, URV cause,
         {
           if (isRvsmrnmi() and nmie)
             {
-              // Smctr: ffc is a synchronous fault reading the ACLIC table-vectored jump
-              // table ("a precise interrupt fault trap (synchronous exception)" per the
-              // comment above), not the original asynchronous interrupt -- classify this
-              // escalation as a TYPE 1 Exception for CTR recording/freeze purposes.
+              // The unexpected trap is the fault reading the jump table, an exception.
               initiateNmi(URV(ffc), origPc, /*isDoubleTrap=*/true, /*interrupt=*/false);
               return false;
             }
-          throw CoreException(CoreException::Stop,
-                              "Core entered critical-error state due to an unexpected trap", 3);
+          enterCriticalError(origPc);
+          return false;
         }
 
       if (nextMode == PM::Machine)
@@ -4205,10 +4430,10 @@ Hart<URV>::aclicSaveContext(PrivilegeMode origMode, PrivilegeMode nextMode, URV 
   bool mipu = isRvsmip() and aclic_ and aclic_->isMipuEnabled();
   bool sipu = isRvssip() and aclic_ and aclic_->isSipuEnabled();
 
-  if (privMode_ == PM::Machine and not mipu)
+  if (mPriv() and not mipu)
     return true;
 
-  if (privMode_ == PM::Supervisor and not sipu)
+  if (privilegeMode() == PM::Supervisor and not sipu)
     return true;
 
   // Tempoarily set MPRV so that we can load from the interrupted context.
@@ -4254,7 +4479,7 @@ Hart<URV>::aclicSaveContext(PrivilegeMode origMode, PrivilegeMode nextMode, URV 
   if (cause == ExceptionCause::NONE)
     {
       intRegs_.write(IntRegNumber::RegSp, va);
-      if (privMode_ == PM::Machine)
+      if (mPriv())
         mcspspush();
       else
         scspspush();
@@ -4294,7 +4519,7 @@ Hart<URV>::aclicSaveContext(PrivilegeMode origMode, PrivilegeMode nextMode, URV 
       // switch to M-mode and redirect to mtvec
       setPrivilegeMode(PM::Machine);
       URV tvec = 0;
-      if (not csRegs_.read(CsrNumber::MTVEC, privMode_, tvec))
+      if (not csRegs_.read(CsrNumber::MTVEC, privilegeMode(), tvec))
         assert(0 and "Failed to read MTVEC in Ssdbltrp escalation");
       setPc((tvec >> 2) << 2);  // direct mode (exception, not vectored)
       return false;
@@ -4310,15 +4535,12 @@ Hart<URV>::aclicSaveContext(PrivilegeMode origMode, PrivilegeMode nextMode, URV 
         {
           if (isRvsmrnmi() and nmie)
             {
-              // Smctr: this local "cause" is the synchronous store-exception that aborted
-              // the ACLIC context-save push, not the original interrupt being delivered --
-              // classify this escalation as a TYPE 1 Exception for CTR purposes, same
-              // reasoning as the table-vectored-jump-table-fault site above.
+              // The unexpected trap is the store fault of the context push, an exception.
               initiateNmi(URV(cause), origPc, /*isDoubleTrap=*/true, /*interrupt=*/false);
               return false;
             }
-          throw CoreException(CoreException::Stop,
-                              "Core entered critical-error state due to an unexpected trap", 3);
+          enterCriticalError(origPc);
+          return false;
         }
 
       if (nextMode == PM::Machine)
@@ -4342,17 +4564,13 @@ Hart<URV>::initiateNmi(URV cause, URV pcToSave, bool isDoubleTrap, bool interrup
 {
   URV nextPc = indexedNmi_ ? nmiPc_ + 4*cause : nmiPc_;
 
-  // Smctr/Ssctr: capture the source mode/virt and the pre-mutation cause now, before any
-  // state below changes privMode_/virtMode_ or (for a real hardware NMI) forces the
-  // sign bit into cause at line ~4320. NMI delivery -- whether a genuine hardware NMI or
-  // an Smdbltrp/Ssdbltrp double-trap escalation -- changes privilege mode and saves a
-  // PC/cause exactly like an ordinary trap, but it bypasses Hart::initiateTrap entirely
-  // (see the early "return"s at its Smdbltrp/Ssdbltrp escalation call sites), so that
-  // function's own trap-entry-recording and freeze-arming hooks (Hart.cpp's M-target
-  // block, ~3824, and its unconditional ctrRecordTrapEntry call, ~3962) never run for
-  // these transfers unless this function duplicates them, which it does at the bottom.
-  PrivilegeMode origMode = privMode_;
-  bool origVirt = virtMode_;
+  bbPrevIsBranch_ = true;  // The handler starts a basic block.
+
+  // Smctr/Ssctr: this delivery bypasses initiateTrap, so the bottom of this function
+  // repeats initiateTrap's freeze arming and trap-entry recording, from the mode and the
+  // cause as they are before the changes below.
+  PrivilegeMode origMode = privilegeMode();
+  bool origVirt = virtMode();
   URV origCause = cause;
 
   if (extensionIsEnabled(RvExtension::Smrnmi))
@@ -4361,15 +4579,19 @@ Hart<URV>::initiateNmi(URV cause, URV pcToSave, bool isDoubleTrap, bool interrup
       if (mnf.bits_.NMIE == 0)
 	return false;  // mnstatus.nmie is off
 
-      hasInterrupt_ = true;
-      interruptCount_++;
+      // A double trap was already counted, and flagged, as the trap it delivers.
+      if (not isDoubleTrap)
+        {
+          hasInterrupt_ = true;
+          interruptCount_++;
+        }
 
       mnf.bits_.NMIE = 0;  // Clear mnstatus.mnie
 
-      mnf.bits_.MNPP = unsigned(privMode_);  // Save privilege mode
+      mnf.bits_.MNPP = unsigned(privilegeMode());  // Save privilege mode
       setPrivilegeMode(PrivilegeMode::Machine);
 
-      mnf.bits_.MNPV = virtMode_;  // Save virtual mode
+      mnf.bits_.MNPV = virtMode();  // Save virtual mode
       setVirtualMode(false);  // Clear virtual mode
 
       if (isRvZicfilp())
@@ -4378,13 +4600,12 @@ Hart<URV>::initiateNmi(URV cause, URV pcToSave, bool isDoubleTrap, bool interrup
           setElp(false);
         }
 
-      if (not csRegs_.write(CsrNumber::MNEPC, privMode_, pcToSave))
+      if (not csRegs_.write(CsrNumber::MNEPC, privilegeMode(), pcToSave))
         assert(0 and "Failed to write MNEPC register");
-      // Spec (rnmi.html line 735): For an exception-triggered double trap (Smdbltrp),
-      // bit MXLEN-1 of mncause must be 0. For a real hardware NMI, it is 1.
-      if (not isDoubleTrap)
+      // A double trap writes mncause as the trap it delivers would have written mcause.
+      if (interrupt)
         cause |= URV(1) << (sizeof(URV)*8 - 1);
-      if (not csRegs_.write(CsrNumber::MNCAUSE, privMode_, cause))
+      if (not csRegs_.write(CsrNumber::MNCAUSE, privilegeMode(), cause))
         assert(0 and "Failed to write MNCAUSE register");
 
       // Update mnstatus, need to poke it to clear NMIE
@@ -4420,15 +4641,23 @@ Hart<URV>::initiateNmi(URV cause, URV pcToSave, bool isDoubleTrap, bool interrup
     ctrRecordTrapEntry(interrupt, origMode, origVirt, PrivilegeMode::Machine,
                         /*nextVirt=*/false, pcToSave, nextPc);
 
-  nmiCount_++;
-  if (instFreq_)
-    accumulateTrapStats(true);
+  // A double trap is counted as the trap it delivers, not as an NMI.
+  if (not isDoubleTrap)
+    nmiCount_++;
+  else if (instFreq_)
+    accumulateTrapStats(cause);
 
   if (hasActiveTrigger())
     {
-      bool isNmi = true, enterDebug = false;
-      bool fire = csRegs_.intTriggerHit(cause, origMode, origVirt, privMode_,
-                                        isBreakpInterruptEnabled(), enterDebug, isNmi);
+      // A double trap matches the triggers as the trap it delivers, not as an RNMI.
+      bool enterDebug = false;
+      bool ie = isBreakpInterruptEnabled();
+      bool fire = false;
+      if (interrupt)
+        fire = csRegs_.intTriggerHit(cause, origMode, origVirt, privilegeMode(), ie, enterDebug,
+                                     not isDoubleTrap /*isNmi*/);
+      else
+        fire = csRegs_.expTriggerHit(cause, origMode, origVirt, privilegeMode(), ie, enterDebug);
       if (enterDebug)
         enterDebugMode_(DebugModeCause::TRIGGER, pc_);
       else if (fire)
@@ -4463,7 +4692,7 @@ Hart<URV>::undelegatedInterrupt(URV cause, URV pcToSave, URV nextPc)
   if (cancelLrOnTrap_)
     cancelLr(CancelLrCause::TRAP);  // Clear LR reservation (if any).
 
-  PrivilegeMode origMode = privMode_;
+  PrivilegeMode origMode = privilegeMode();
 
   // NMI is taken in machine mode.
   setPrivilegeMode(PrivilegeMode::Machine);
@@ -4472,15 +4701,15 @@ Hart<URV>::undelegatedInterrupt(URV cause, URV pcToSave, URV nextPc)
   // Save address of instruction that caused the exception or address
   // of interrupted instruction.
   pcToSave = (pcToSave >> 1) << 1; // Clear least sig bit.
-  if (not csRegs_.write(CsrNumber::MEPC, privMode_, pcToSave))
+  if (not csRegs_.write(CsrNumber::MEPC, privilegeMode(), pcToSave))
     assert(0 and "Failed to write EPC register");
 
   // Save the exception cause.
-  if (not csRegs_.write(CsrNumber::MCAUSE, privMode_, cause))
+  if (not csRegs_.write(CsrNumber::MCAUSE, privilegeMode(), cause))
     assert(0 and "Failed to write CAUSE register");
 
   // Clear mtval
-  if (not csRegs_.write(CsrNumber::MTVAL, privMode_, 0))
+  if (not csRegs_.write(CsrNumber::MTVAL, privilegeMode(), 0))
     assert(0 and "Failed to write MTVAL register");
 
   // Update status register saving MIE in MPIE and previous privilege
@@ -4680,7 +4909,10 @@ Hart<URV>::syncPmamgrToPmacfg()
       Pma pma;
       uint64_t mask = 0, low = 0, high = 0;
       if (pmaMgr_.unpackPmacfg(cfgVal, low, high, mask, pma))
-        pmaMgr_.setRegionPma(i, pma);
+        {
+          pmaMgr_.setRegionPma(i, pma);
+          pmaMgr_.updateMemMappedAttrib(i);
+        }
 
       auto maskNum = csRegs_.advance(CN::PMAMASK0, i);
       processPmamaskChange(maskNum);
@@ -4709,7 +4941,10 @@ Hart<URV>::syncPmamgrToPmacfg()
       Pma pma;
       uint64_t mask = 0, low = 0, high = 0;
       if (pmaMgr_.unpackPmacfg(cfgVal, low, high, mask, pma))
-        pmaMgr_.setRegionPma(i, pma);
+        {
+          pmaMgr_.setRegionPma(i, pma);
+          pmaMgr_.updateMemMappedAttrib(i);
+        }
 
       processPmamaskChange(CN::MIREG2);
     }
@@ -4881,8 +5116,13 @@ Hart<URV>::postCsrUpdate(CsrNumber csr, URV val, URV lastVal)
       DcsrFields<URV> dcsr(val);
       dcsrStep_ = dcsr.bits_.STEP;
       dcsrStepIe_ = dcsr.bits_.STEPIE;
+      updateBigEndian();  // dcsr.mprven decides whether MPRV applies in Debug Mode.
       return;
     }
+
+  // mnstatus.NMIE = 0 makes the hart ignore mstatus.MPRV (smrnmi.adoc mnstatus_mprv_clear).
+  if (csr == CN::MNSTATUS)
+    updateBigEndian();
 
   if (csr >= CN::PMPCFG0 and csr <= CN::PMPCFG15)
     {
@@ -4894,7 +5134,17 @@ Hart<URV>::postCsrUpdate(CsrNumber csr, URV val, URV lastVal)
     {
       unsigned config = csRegs_.getPmpConfigByteFromPmpAddr(csr);
       auto type = Pmp::Type((config >> 3) & 3);
-      if (type != Pmp::Type::Off)
+      // A TOR entry takes its lower bound from the preceding pmpaddr whatever the
+      // A field of the preceding entry holds, so a change to pmpaddr(i) matters if
+      // entry i+1 is TOR even when entry i is OFF.
+      bool nextIsTor = false;
+      if (csr != CN::PMPADDR63)
+        {
+          auto nextCsr = CsRegs<URV>::advance(csr, 1);
+          unsigned nextConfig = csRegs_.getPmpConfigByteFromPmpAddr(nextCsr);
+          nextIsTor = Pmp::Type((nextConfig >> 3) & 3) == Pmp::Type::Tor;
+        }
+      if (type != Pmp::Type::Off or nextIsTor)
         updateMemoryProtection();
       return;
     }
@@ -4945,24 +5195,11 @@ Hart<URV>::postCsrUpdate(CsrNumber csr, URV val, URV lastVal)
 
   // Update cached value of VTYPE
   if (csr == CN::VTYPE)
-    {
-      if (URV newVal = 0; peekCsr(csr, newVal))
-        {
-          VtypeFields<URV> vtype(newVal);
-          bool vill = vtype.bits_.VILL;
-          bool ma = vtype.bits_.VMA;
-          bool ta = vtype.bits_.VTA;
-          auto gm = GroupMultiplier(vtype.bits_.LMUL);
-          auto ew = ElementWidth(vtype.bits_.SEW);
-          vecRegs_.updateConfig(ew, gm, ma, ta, vill);
-          vecRegs_.setAltfmt(vtype.bits_.ALTFMT);
-
-          disas_.setVecSew(ew);
-          disas_.setVecAltfmt(vtype.bits_.ALTFMT);
-        }
-    }
+    updateCachedVtype();
   else if (csr == CN::VL)
     vecRegs_.elemCount(val);
+  else if (csr == CN::MTYPE)
+    updateCachedMtype();
 
   if (csr == CN::VSTART or csr == CN::VXSAT or csr == CN::VXRM or
       csr == CN::VCSR or csr == CN::VL or csr == CN::VTYPE or
@@ -4970,7 +5207,14 @@ Hart<URV>::postCsrUpdate(CsrNumber csr, URV val, URV lastVal)
     markVsDirty();
 
   if (csr == CN::MISA and lastVal != val)
-    processExtensions(false);
+    {
+      // Clearing misa.H clears mnstatus.MNPV; record it as a write like mstatus below.
+      URV mnstatusPrev = 0, mnstatusNew = 0;
+      bool hasMnstatus = peekCsr(CN::MNSTATUS, mnstatusPrev);
+      processExtensions(false);
+      if (hasMnstatus and peekCsr(CN::MNSTATUS, mnstatusNew) and mnstatusNew != mnstatusPrev)
+        csRegs_.recordWrite(CN::MNSTATUS);
+    }
   else if (csr == CN::MENVCFG or csr == CN::SENVCFG or csr == CN::HENVCFG or
            csr == CN::MENVCFGH or csr == CN::HENVCFGH)
     {
@@ -4984,6 +5228,8 @@ Hart<URV>::postCsrUpdate(CsrNumber csr, URV val, URV lastVal)
       csRegs_.updateSsp();
       stimecmpActive_ = csRegs_.menvcfgStce();
       vstimecmpActive_ = csRegs_.henvcfgStce();
+      if (isRvh())
+        updateCachedVsstatus();  // DTE decides whether vsstatus.SDT reads zero.
     }
   else if (csr == CN::MSECCFG)
     {
@@ -5017,25 +5263,34 @@ Hart<URV>::postCsrUpdate(CsrNumber csr, URV val, URV lastVal)
     }
 
   // Update cached values of M/S/VS/H STATUS.
-  if (csr == CN::SSTATUS)
+  if (csr == CN::SSTATUS and not virtMode())
     {
-      updateCachedSstatus();
-      // Ssdbltrp: sstatus write path — SDT=1 forces SIE=0. Must be checked here
-      // because updateCachedSstatus() already synced mstatus_ from the backing store,
-      // so the peekMstatus() != mstatus_.value() branch below will be false.
+      updateCachedMstatus();
+      // Ssdbltrp: sstatus write path — SDT=1 forces SIE=0. The mstatus block below
+      // is not entered for an SSTATUS write.
       if (isRvssdbltrp() and mstatus_.bits_.SDT and mstatus_.bits_.SIE)
         {
           mstatus_.bits_.SIE = 0;
           writeMstatus();
         }
     }
-  else if (csr == CN::VSSTATUS)
-    updateCachedVsstatus();
+  else if (csr == CN::VSSTATUS or csr == CN::SSTATUS)
+    {
+      // VSSTATUS, or SSTATUS in VS/VU-mode, which accesses VSSTATUS. Ssdbltrp: SDT=1
+      // forces SIE=0 at VS level too.
+      updateCachedVsstatus();
+      if (isRvssdbltrp() and vsstatus_.bits_.SDT and vsstatus_.bits_.SIE)
+        {
+          vsstatus_.bits_.SIE = 0;
+          pokeCsr(CN::VSSTATUS, vsstatus_.value_);
+          updateCachedVsstatus();
+        }
+    }
 
   // On RV32, mstatus_ caches mstatush:mstatus, so compare both halves.
   bool mstatusChanged = csRegs_.read64(CN::MSTATUS) != mstatus_.value();
 
-  if (mstatusChanged or csr == CN::MSTATUSH)
+  if (mstatusChanged or csr == CN::MSTATUS or csr == CN::MSTATUSH)
     {
       updateCachedMstatus();
       if (isRvsmdbltrp() and mstatus_.bits_.MDT)
@@ -5045,8 +5300,11 @@ Hart<URV>::postCsrUpdate(CsrNumber csr, URV val, URV lastVal)
         }
       // Ssdbltrp: mstatus write path — SDT=1 forces SIE=0
       // (supervisor.adoc §sstatus_sdt: "When sstatus.SDT is set to 1 by an
-      //  explicit CSR write, SIE is cleared to 0.")
-      if (isRvssdbltrp() and mstatus_.bits_.SDT and mstatus_.bits_.SIE)
+      //  explicit CSR write, SIE is cleared to 0."), whether or not the write changed
+      // mstatus, as for sstatus above. A change of mstatus by a write of another CSR,
+      // such as menvcfg.DTE making a stored SDT=1 visible again, is not a write of
+      // mstatus and has no side effect (csrs.adoc §Zicsr_field_modulation_no_side_effects).
+      if (isRvssdbltrp() and csr == CN::MSTATUS and mstatus_.bits_.SDT and mstatus_.bits_.SIE)
         {
           mstatus_.bits_.SIE = 0;
           writeMstatus();
@@ -5114,9 +5372,61 @@ Hart<URV>::pokeCsr(CsrNumber csr, URV val, bool virtMode)
   if (not csRegs_.peek(csr, lastVal, virtMode) or not csRegs_.poke(csr, val, virtMode))
     return false;
 
-  postCsrUpdate(csr, val, lastVal);
+  postCsrUpdate(csrWriteTarget(csr, virtMode), val, lastVal);
 
   return true;
+}
+
+
+template <typename URV>
+void
+Hart<URV>::updateCachedVtype()
+{
+  if (URV newVal = 0; peekCsr(CsrNumber::VTYPE, newVal))
+    {
+      VtypeFields<URV> vtype(newVal);
+      bool vill = vtype.bits_.VILL;
+      bool ma = vtype.bits_.VMA;
+      bool ta = vtype.bits_.VTA;
+      auto gm = GroupMultiplier(vtype.bits_.LMUL);
+      auto ew = ElementWidth(vtype.bits_.SEW);
+      vecRegs_.updateConfig(ew, gm, ma, ta, vill);
+      vecRegs_.setAltfmt(vtype.bits_.ALTFMT);
+
+      disas_.setVecSew(ew);
+      disas_.setVecAltfmt(vtype.bits_.ALTFMT);
+
+      // Zvt tile element width (TEW = SEW*TWIDEN) depends on SEW.
+      zvtState_.setSewBits(VecRegs::elemWidthInBits(ew));
+    }
+}
+
+
+template <typename URV>
+void
+Hart<URV>::updateCachedMtype()
+{
+  if (URV newVal = 0; peekCsr(CsrNumber::MTYPE, newVal))
+    {
+      MtypeFields<URV> mtype(newVal);
+      unsigned mtwiden = mtype.bits_.MTWIDEN;
+      unsigned tk = mtype.bits_.TK;
+      unsigned tm = mtype.bits_.TM;
+      zvtState_.setTk(tk);
+      zvtState_.setMtwiden(mtwiden);
+      zvtState_.setTm(tm);
+    }
+}
+
+
+template <typename URV>
+CsrNumber
+Hart<URV>::csrWriteTarget(CsrNumber csr, bool virtMode) const
+{
+  URV sel = 0;
+  if (isSiregCsr(csr) and not virtMode and peekCsr(CsrNumber::SISELECT, sel))
+    return csRegs_.counterDelegTarget(csr, sel);
+  return csr;
 }
 
 
@@ -5246,6 +5556,7 @@ Hart<URV>::pokePc(URV address)
 {
   setPc(address);
   bbPc_ = pc_;
+  bbPrevIsBranch_ = true;
 }
 
 
@@ -5423,22 +5734,23 @@ Hart<URV>::configIsa(std::string_view isa, bool updateMisa)
   // configurations in the user config file (e.g. whisper.json).
   csRegs_.setDefaultMasks(isa_);
 
-  // MSTATUS.SUM is read-only zero if SATP.MODE is read-only zero (only Bare supported).
+  // MSTATUS.SUM, MXR and TVM are read-only zero if SATP.MODE is read-only zero (only
+  // Bare supported).
   using SM = SvMode;
   bool bareOnly = true;
   for (auto mode : { SM::Sv32, SM::Sv39, SM::Sv48, SM::Sv57, SM::Sv64 })
     bareOnly = bareOnly and not virtMem_.isModeSupported(mode);
   if (bareOnly)
     {
-      MstatusFields<URV> sum{0};
-      sum.bits_.SUM = 1;
+      MstatusFields<URV> roz{0};
+      roz.bits_.SUM = roz.bits_.MXR = roz.bits_.TVM = 1;
       for (auto csrn : { CsrNumber::MSTATUS, CsrNumber::SSTATUS })
         {
           auto csr = csRegs_.findCsr(csrn);
           if (csr)
             {
-              csr->setWriteMask(csr->getWriteMask() & ~sum.value_);
-              csr->setPokeMask(csr->getPokeMask() & ~sum.value_);
+              csr->setWriteMask(csr->getWriteMask() & ~roz.value_);
+              csr->setPokeMask(csr->getPokeMask() & ~roz.value_);
             }
         }
     }
@@ -5846,16 +6158,11 @@ Hart<URV>::accumulateInstructionStats(const DecodedInst& di)
 
 template <typename URV>
 void
-Hart<URV>::accumulateTrapStats(bool isNmi)
+Hart<URV>::accumulateTrapStats(URV causeVal)
 {
-  URV causeVal = peekCsr(CsrNumber::MCAUSE);
-
-  // If most sig bit of mcause is 1, we have an interrupt.
   bool isInterrupt = causeVal >> (sizeof(causeVal)*8 - 1);
 
-  if (isNmi)
-    ;
-  else if (isInterrupt)
+  if (isInterrupt)
     {
       causeVal = (causeVal << 1) >> 1;  // Clear most sig bit.
       if (causeVal < interruptStat_.size())
@@ -6061,6 +6368,10 @@ void
 handleExceptionForGdb(WdRiscv::Hart<URV>& hart, int fd, bool notifyStop);
 
 
+//NOLINTNEXTLINE(bugprone-reserved-identifier, cppcoreguidelines-avoid-non-const-global-variables)
+extern void (*__tracerExtension)(void*);
+
+
 // Return true if debug mode is entered and false otherwise.
 template <typename URV>
 bool
@@ -6078,7 +6389,7 @@ Hart<URV>::takeTriggerAction(FILE* traceFile, URV pc, URV info,
       evaluateDebugStep();
     }
 
-  if (traceFile)
+  if (traceFile or __tracerExtension)
     {
       std::string instStr;
       if (di)
@@ -6242,13 +6553,22 @@ Hart<URV>::fetchInstWithTrigger(URV addr, uint64_t& physAddr, uint32_t& inst, FI
 	  advanceCtrCycleCounter();
 	}
 
-      // Fetch was successful, but injected exception.
       if (fetch)
         {
+          // Fetch was successful, but we have a user injected exception.
           uint64_t tval = pc_;  // For MTVAL/STVAL
-          // Adjust MTVAL/STVAL for line crossers if fault is on 2nd line.
-          if (injectAddr_ != 0 and cacheLineNum(pc_) != cacheLineNum(injectAddr_))
-            tval = cacheLineAlign(tval) + cacheLineSize();
+          if (injectAddr_ != 0)
+            {
+              if (injectAddr_ >= pc_ and injectAddr_ < pc_ + instructionSize(inst))
+                tval = injectAddr_;
+              else if (cacheLineNum(pc_) == cacheLineNum(injectAddr_))
+                tval = pc_;
+              else if ((cacheLineNum(pc_) + 1) == cacheLineNum(injectAddr_))
+                tval = cacheLineAlign(tval) + cacheLineSize();  // Line crossing instruction
+              else
+                std::cerr << "Error: Injected fetch exception 0x" << std::hex << injectAddr_
+                          << " does not match instruction pc 0x" << pc_ << '\n' << std::dec;
+            }
           initiateException(injectException_, pc_, tval);
         }
 
@@ -6352,6 +6672,12 @@ Hart<URV>::untilAddress(uint64_t address, FILE* traceFile)
 
 	  ++execCount_;
 
+          if (criticalError_ and not debugMode_)
+            {
+              enterCriticalError(pc_);
+              continue;
+            }
+
           if (hasActiveTrigger() and icountTriggerFired() and breakpOrEnterDebugTripped())
             {
               zeroTvalBreakp_ = true;
@@ -6400,7 +6726,8 @@ Hart<URV>::untilAddress(uint64_t address, FILE* traceFile)
 
           // Increment pc and execute instruction
 	  pc_ += di->instSize();
-          auto incMinstret = minstretEnabled();
+          auto incMinstret = minstretEnabled() and not isDebugModeStopCount(*this);
+          bool bbStart = bbPrevIsBranch_;  // Before execute, which may trap.
 	  execute(di);
 
 	  if (mcycleEnabled())
@@ -6444,7 +6771,8 @@ Hart<URV>::untilAddress(uint64_t address, FILE* traceFile)
 	      continue;
 	    }
 
-          if (incMinstret)
+          // An ebreak that enters Debug Mode does not retire, whatever dcsr.stopcount holds.
+          if (incMinstret and not ebreakInstDebug_)
             ++minstret_;
 
           // Unlike minstret, this is not inhibited.
@@ -6455,12 +6783,12 @@ Hart<URV>::untilAddress(uint64_t address, FILE* traceFile)
 
 	  if (bbFile_)
 	    {
-	      countBasicBlocks(bbPrevIsBranch_, physPc);
-	      bbPrevIsBranch_ = di->isBranch();
+	      countBasicBlocks(bbStart, physPc);
+	      bbPrevIsBranch_ = endsBasicBlock(*di);
 	    }
 
 	  if (instrLineTrace_)
-	    memory_.traceInstructionLine(currPc_, physPc);
+	    traceInstructionLines(physPc);
 
 	  if (doStats)
 	    accumulateInstructionStats(*di);
@@ -6596,6 +6924,7 @@ Hart<URV>::simpleRun()
           hasLim = hasLim or isRvs() or isRvu() or isRvv() or hasAclint() or imsic_ or aplic_;
           hasLim = hasLim or traceCacheOn_;
           hasLim = hasLim or canReceiveInterrupts() or hintOps_;
+          hasLim = hasLim or isRvsmdbltrp();  // Only the loop with a limit checks the critical-error state.
 
           if (hasLim)
             simpleRunWithLimit();
@@ -6671,10 +7000,19 @@ Hart<URV>::dumpBasicBlocks()
 }
 
 
+/// A basic block is identified by the physical address of its entry: the
+/// instruction after a control transfer or a trap (see endsBasicBlock). It
+/// extends to the next control transfer, also where it falls through into
+/// the entry of another block, so that a block does not depend on which
+/// branch targets were seen before. Blocks are followed outside the region of
+/// interest too, so that the first instructions in it go to their own block.
 template <typename URV>
 void
-Hart<URV>::countBasicBlocks(bool isBranch, uint64_t physPc)
+Hart<URV>::countBasicBlocks(bool newBlock, uint64_t physPc)
 {
+  if (newBlock)
+    bbPc_ = physPc;
+
   if (not traceOn_)
     return;
 
@@ -6682,24 +7020,7 @@ Hart<URV>::countBasicBlocks(bool isBranch, uint64_t physPc)
     dumpBasicBlocks();
 
   bbInsts_++;
-
-  if (isBranch)
-    {
-      auto& blockStat = basicBlocks_[physPc];
-      blockStat.count_++;
-      bbPc_ = physPc;
-    }
-  else
-    {
-      auto iter = basicBlocks_.find(physPc);
-      if (iter != basicBlocks_.end())
-	{
-	  iter->second.count_++;
-	  bbPc_ = physPc;
-	}
-      else
-	basicBlocks_[bbPc_].count_++;
-    }
+  basicBlocks_[bbPc_].count_++;
 }
 
 
@@ -6727,10 +7048,16 @@ Hart<URV>::simpleRunWithLimit()
       currPc_ = pc_;
       ++execCount_;
 
+      if (criticalError_ and not debugMode_)
+        {
+          enterCriticalError(pc_);
+          continue;
+        }
+
       if ((effectiveMie_ or
-          (privMode_ != PrivilegeMode::Machine and effectiveSie_) or
-          (virtMode_ and (effectiveVsie_ or hasHvi())))
-            and processExternalInterrupt(nullptr, instStr))
+           (not mPriv() and effectiveSie_) or
+           (virtMode() and (effectiveVsie_ or hasHvi())))
+          and processExternalInterrupt(nullptr, instStr))
         continue;  // Next instruction in trap handler.
 
       // Fetch/decode unless match in decode cache.
@@ -6745,7 +7072,8 @@ Hart<URV>::simpleRunWithLimit()
       di->resetAddr(pc_);
 
       pc_ += di->instSize();
-      auto incMinstret = minstretEnabled();
+      auto incMinstret = minstretEnabled() and not isDebugModeStopCount(*this);
+      bool bbStart = bbPrevIsBranch_;  // Before execute, which may trap.
       execute(di);
 
       if (mcycleEnabled())
@@ -6756,7 +7084,8 @@ Hart<URV>::simpleRunWithLimit()
 
       if (not hasException_)
         {
-          if (incMinstret)
+          // An ebreak that enters Debug Mode does not retire, whatever dcsr.stopcount holds.
+          if (incMinstret and not ebreakInstDebug_)
             ++minstret_;
           ++retireCount_;
 
@@ -6764,19 +7093,24 @@ Hart<URV>::simpleRunWithLimit()
           maybeRecordCtrTransfer(*di);
         }
 
-      if (instrLineTrace_)
-	memory_.traceInstructionLine(currPc_, physPc);
+      // A write to mcountinhibit takes effect from the next instruction (as in untilAddress).
+      prevPerfControl_ = perfControl_;
 
-      if (bbFile_)
+      if (instrLineTrace_)
+	traceInstructionLines(physPc);
+
+      // Like untilAddress, count retired instructions only: not one that
+      // raised an exception.
+      if (bbFile_ and not hasException_)
 	{
-	  countBasicBlocks(bbPrevIsBranch_, physPc);
-	  bbPrevIsBranch_ = di->isBranch();
+	  countBasicBlocks(bbStart, physPc);
+	  bbPrevIsBranch_ = endsBasicBlock(*di);
 	}
 
       if (traceBranchOn and (di->isBranch() or di->isXRet()))
 	traceBranch(di);
 
-      if (traceOn_) // and lastPriv_ == PrivilegeMode::User)
+      if (traceOn_ and not hasException_) // and lastPriv_ == PrivilegeMode::User)
         {
           traceCount_++;
           if (not traceWasOn)
@@ -6796,6 +7130,10 @@ Hart<URV>::simpleRunNoLimit()
     {
       tickTime();
 
+      // Clear hasException_ and the other per-instruction flags, as the other run loops do;
+      // otherwise one trap leaves hasException_ set for the rest of the run.
+      resetExecInfo();
+
       currPc_ = pc_;
       ++execCount_;
 
@@ -6812,7 +7150,16 @@ Hart<URV>::simpleRunNoLimit()
         }
 
       pc_ += di->instSize();
+      auto incMinstret = minstretEnabled() and not isDebugModeStopCount(*this);
       execute(di);
+
+      if (mcycleEnabled())
+        {
+          ++cycleCount_;
+          advanceCtrCycleCounter();
+        }
+      if (incMinstret and not hasException_ and not ebreakInstDebug_)
+        ++minstret_;
 
       ++retireCount_;
 
@@ -6820,7 +7167,7 @@ Hart<URV>::simpleRunNoLimit()
       // no hasException_/trap guard at all around retireCount_ -- it is only selected
       // when hasLim is false (see simpleRun()), which excludes S/U-mode and interrupts
       // but does NOT exclude the possibility of an exception trapping back to M-mode.
-      // retireCount_/minstret_'s own lack of a guard here is a pre-existing,
+      // retireCount_'s own lack of a guard here is a pre-existing,
       // out-of-scope-for-this-feature accounting gap in the loop and is left as-is, but
       // maybeRecordCtrTransfer must not inherit it: smctr.adoc L444 requires a transfer
       // to actually complete/retire to qualify for recording, so -- exactly like
@@ -6828,6 +7175,9 @@ Hart<URV>::simpleRunNoLimit()
       // is skipped whenever the instruction just executed trapped instead of retiring.
       if (not hasException_)
         maybeRecordCtrTransfer(*di);
+
+      // A write to mcountinhibit takes effect from the next instruction (as in untilAddress).
+      prevPerfControl_ = perfControl_;
     }
 
   return true;
@@ -6890,7 +7240,7 @@ Hart<URV>::loadBranchTrace(const std::string& path, bool compress)
       namespace FS = std::filesystem;
       if (FS::exists(FS::path{zpath}))
         {
-          std::string cmd = "zstd -q -dc " + zpath;
+          std::string cmd = "zstd -q -dcf " + zpath;  // -f: also through symbolic links
           file = util::file::make_shared_file(popen(cmd.c_str(), "r"),
                                               util::file::FileCloseF::PCLOSE);
           if (not file)
@@ -7041,7 +7391,7 @@ Hart<URV>::loadCacheTrace(const std::string& path, bool compress)
       namespace FS = std::filesystem;
       if (FS::exists(FS::path{filePath}))
         {
-          std::string cmd = "zstd -q -dc " + filePath;
+          std::string cmd = "zstd -q -dcf " + filePath;  // -f: also through symbolic links
           file = util::file::make_shared_file(popen(cmd.c_str(), "r"),
                                               util::file::FileCloseF::PCLOSE);
           if (not file)
@@ -7064,6 +7414,7 @@ Hart<URV>::loadCacheTrace(const std::string& path, bool compress)
     }
   
   cacheBuffer_.clear();
+  lastCacheFetch_ = lastCacheData_ = 0;
   char* buf = nullptr;
   std::unique_ptr<char, decltype(std::free)*> autoFree(buf, std::free);
   size_t bufSize = 0;
@@ -7088,7 +7439,7 @@ Hart<URV>::loadCacheTrace(const std::string& path, bool compress)
       uint64_t pa = strtoull(tokens.at(2).c_str(), nullptr, 0);
       uint64_t count = strtoull(tokens.at(3).c_str(), nullptr, 0);
 
-      cacheBuffer_.push_back(CacheRecord(type, va, pa, count));
+      pushCacheRecord(CacheRecord(type, va, pa, count));
     }
 
   if (cacheBuffer_.empty())
@@ -7125,7 +7476,7 @@ Hart<URV>::traceCache(uint64_t va, uint64_t pa1, uint64_t pa2, bool r, bool w, b
       line2Cache = pma.isCacheable() and (lineNum1 != lineNum2);
     }
 
-  CacheRecord* last = x? lastCacheFetch_ : lastCacheData_;
+  CacheRecord* last = cacheRecord(x? lastCacheFetch_ : lastCacheData_);
   if (fencei or inval)
     last = nullptr;
 
@@ -7145,36 +7496,37 @@ Hart<URV>::traceCache(uint64_t va, uint64_t pa1, uint64_t pa2, bool r, bool w, b
   bool updateLast = false;
   if ((not last or lineNum1 != last->plineNum_) and line1Cache)
     {
-      cacheBuffer_.push_back(CacheRecord(type, cacheLineNum(va), lineNum1, execCount_));
+      pushCacheRecord(CacheRecord(type, cacheLineNum(va), lineNum1, execCount_));
       updateLast = true;
     }
 
   if ((not last or lineNum2 != last->plineNum_) and line2Cache)
     {
-      cacheBuffer_.push_back(CacheRecord(type, cacheLineNum(va), lineNum2, execCount_));
+      pushCacheRecord(CacheRecord(type, cacheLineNum(va), lineNum2, execCount_));
       updateLast = true;
     }
 
   if (updateLast and (r or w or x))
     {
       if (r or w)
-        lastCacheData_ = &cacheBuffer_.back();
+        lastCacheData_ = cachePushCount_;
       if (x)
-        lastCacheFetch_ = &cacheBuffer_.back();
+        lastCacheFetch_ = cachePushCount_;
       return;
     }
 
   if (inval)
     {
       assert(lineNum1 == lineNum2);
-      if (lineNum1 == lastCacheData_->plineNum_)
-        lastCacheData_ = nullptr;
+      const CacheRecord* lastData = cacheRecord(lastCacheData_);
+      if (lastData and lineNum1 == lastData->plineNum_)
+        lastCacheData_ = 0;
       return;
     }
 
   if (fencei)
     {
-      lastCacheFetch_ = nullptr;
+      lastCacheFetch_ = 0;
       return;
     }
 }
@@ -7266,10 +7618,6 @@ Hart<URV>::acceptGdbConnection()
 }
 
 
-//NOLINTNEXTLINE(bugprone-reserved-identifier, cppcoreguidelines-avoid-non-const-global-variables)
-extern void (*__tracerExtension)(void*);
-
-
 /// Run indefinitely.  If the tohost address is defined, then run till
 /// a write is attempted to that address.
 template <typename URV>
@@ -7358,7 +7706,7 @@ Hart<URV>::isInterruptPossible(URV mip, URV sip, [[maybe_unused]] URV vsip,
 
   // Non-delegated interrupts are destined for machine mode.
   URV mdest = mip & effectiveMie_;  // Interrupts destined for machine mode.
-  if ((mstatus_.bits_.MIE or privMode_ != PM::Machine) and mdest != 0)
+  if ((mstatus_.bits_.MIE or not mPriv()) and mdest != 0)
     {
       // Check for interrupts destined for machine-mode (not-delegated).
       for (InterruptCause ic : mInterrupts_)
@@ -7371,14 +7719,14 @@ Hart<URV>::isInterruptPossible(URV mip, URV sip, [[maybe_unused]] URV vsip,
             }
         }
     }
-  if (privMode_ == PM::Machine)
+  if (mPriv())
     return false;   // Interrupts destined for lower privileges are disabled.
 
   nextMode = PM::Supervisor;
 
   // Delegated but non-h-delegated interrupts are destined for supervisor mode (S/HS).
   URV sdest = sip & effectiveSie_;
-  if ((mstatus_.bits_.SIE or virtMode_ or privMode_ == PM::User) and sdest != 0)
+  if ((mstatus_.bits_.SIE or virtMode() or privilegeMode() == PM::User) and sdest != 0)
     {
       for (InterruptCause ic : sInterrupts_)
         {
@@ -7395,12 +7743,12 @@ Hart<URV>::isInterruptPossible(URV mip, URV sip, [[maybe_unused]] URV vsip,
   // M/HS/U modes. If mode is M/HS then VS-destined are disabled because of VS is a lower
   // privilege. If mode is U then VS-destined are explicilty disabled (see section 9.1 of
   // privileged spec).
-  if (not virtMode_)
+  if (not virtMode())
     return false;
 
   // Check for interrupts destined to VS privilege. Possible if pending (mip), enabled
   // (mie), delegated, and h-delegated.
-  bool vsEnabled = vsstatus_.bits_.SIE  or  (virtMode_ and privMode_ == PM::User);
+  bool vsEnabled = vsstatus_.bits_.SIE or vuPriv();
   if (not vsEnabled)
     return false;
 
@@ -7427,7 +7775,7 @@ Hart<URV>::isInterruptPossible(URV mip, URV sip, [[maybe_unused]] URV vsip,
   else
     {
       URV vstopi;
-      if (csRegs_.readTopi(CsrNumber::VSTOPI, vstopi, false, hvi))
+      if (csRegs_.readTopi(CsrNumber::VSTOPI, vstopi, false, hvi, deferredInterrupts_))
         {
           if (vstopi)
             {
@@ -7594,8 +7942,13 @@ Hart<URV>::processTimerInterrupt()
   // Fast path: before the next threshold and with no timer input changed, no MIP timer
   // bit can flip, so the recompute below is a no-op; skip it. The VS-timer is excluded
   // from the deadline (wraparound safety), so disable the fast path when it is active.
-  if (not timerStateStale_ and not vstimecmpActive_ and time_ < nextTimerDeadline_)
+  // Time going backwards (mtime store or wraparound) can drop a pending timer bit, and the
+  // deadline only tracks future thresholds, so take the slow path in that case.
+  uint64_t timeNow = time_;
+  if (not timerStateStale_ and not vstimecmpActive_ and timeNow >= lastTimerEvalTime_ and
+      timeNow < nextTimerDeadline_)
     return;
+  lastTimerEvalTime_ = timeNow;
 
   URV mipVal = csRegs_.overrideWithMvip(csRegs_.peekMipRaw());
   URV prev = mipVal;
@@ -7762,6 +8115,12 @@ Hart<URV>::singleStep(DecodedInst& di, FILE* traceFile)
       resetExecInfo(); clearTraceData();
 
       ++execCount_;
+
+      if (criticalError_ and not debugMode_)
+        {
+          enterCriticalError(pc_);
+          return;
+        }
 
       if (hasActiveTrigger() and icountTriggerFired() and breakpOrEnterDebugTripped())
         {
@@ -11849,6 +12208,90 @@ Hart<URV>::execute(const DecodedInst* di)
       execZilx(di);
       return;
 
+    case InstId::msettn:
+      execMsettn(di);
+      return;
+
+    case InstId::msettm:
+      execMsettm(di);
+      return;
+
+    case InstId::msettk:
+      execMsettk(di);
+      return;
+
+    case InstId::msetmtypei:
+      execMsetmtypei(di);
+      return;
+
+    case InstId::msetmtype:
+      execMsetmtype(di);
+      return;
+
+    case InstId::vtle8:
+      execVtle8(di);
+      return;
+
+    case InstId::vtle16:
+      execVtle16(di);
+      return;
+
+    case InstId::vtle32:
+      execVtle32(di);
+      return;
+
+    case InstId::vtle64:
+      execVtle64(di);
+      return;
+
+    case InstId::vtse8:
+      execVtse8(di);
+      return;
+
+    case InstId::vtse16:
+      execVtse16(di);
+      return;
+
+    case InstId::vtse32:
+      execVtse32(di);
+      return;
+
+    case InstId::vtse64:
+      execVtse64(di);
+      return;
+
+    case InstId::vtmv_v_t:
+      execVtmv_v_t(di);
+      return;
+
+    case InstId::vtmv_t_v:
+      execVtmv_t_v(di);
+      return;
+
+    case InstId::vtzero:
+      execVtzero(di);
+      return;
+
+    case InstId::vtdiscard:
+      execVtdiscard(di);
+      return;
+
+    case InstId::vtmmu_tvv:
+      execVtmmu_tvv(di);
+      return;
+
+    case InstId::vtmms_tvv:
+      execVtmms_tvv(di);
+      return;
+
+    case InstId::vtfmm_tvv:
+      execVtfmm_tvv(di);
+      return;
+
+    case InstId::vtfmm_alt_tvv:
+      execVtfmm_alt_tvv(di);
+      return;
+
     case InstId::endId_:
       assert(0 && "Error: Shouldn't be able to get here");
       return;
@@ -11879,7 +12322,14 @@ Hart<URV>::enterDebugMode_(DebugModeCause cause, URV pc)
   if (debugMode_)
     std::cerr << "Warning: Entering debug-mode while in debug-mode\n";
   debugMode_ = true;
+  bbPrevIsBranch_ = true;
   csRegs_.enterDebug(true);
+
+  // The hart runs in Debug Mode: clear the critical-error stop's finished mark. The
+  // next step outside Debug Mode enters the state again and restores it.
+  if (criticalError_)
+    setTargetProgramFinished(false);
+
   enteredDebugMode_ = (cause == DebugModeCause::EBREAK) or
                       (cause == DebugModeCause::TRIGGER);
 
@@ -11890,8 +12340,8 @@ Hart<URV>::enterDebugMode_(DebugModeCause cause, URV pc)
     {
       DcsrFields<URV> dcsr(value);
       dcsr.bits_.CAUSE = URV(cause);
-      dcsr.bits_.PRV = URV(privMode_) & 0x3;
-      dcsr.bits_.V = virtMode_;
+      dcsr.bits_.PRV = URV(privilegeMode()) & 0x3;
+      dcsr.bits_.V = virtMode();
       if (isRvZicfilp())
         {
           dcsr.bits_.PELP = elp_;
@@ -11914,6 +12364,26 @@ Hart<URV>::enterDebugMode_(DebugModeCause cause, URV pc)
       pc_ = debugParkLoop_;
       inDebugParkLoop_ = true;
     }
+}
+
+
+template <typename URV>
+void
+Hart<URV>::enterCriticalError(URV pc)
+{
+  criticalError_ = true;
+  criticalErrorStep_ = true;
+  setPc(pc);
+
+  URV dcsrVal = 0;
+  if (peekCsr(CsrNumber::DCSR, dcsrVal) and DcsrFields<URV>{dcsrVal}.bits_.CETRIG)
+    {
+      enterDebugMode_(DebugModeCause::CRITICAL_ERROR, pc);
+      return;
+    }
+
+  throw CoreException(CoreException::Stop,
+                      "Core entered critical-error state due to an unexpected trap", 3);
 }
 
 
@@ -11957,17 +12427,59 @@ Hart<URV>::exitDebugMode()
 
   DcsrFields<URV> dcsrf(dcsrVal);
 
-  // Restore privilege mode.
   auto pm = PrivilegeMode{dcsrf.bits_.PRV};
+  bool vm = dcsrf.bits_.V;
+
+  // Sdext resume: if the new privilege mode is less privileged than M, MPRV is cleared
+  // and, with Smdbltrp, MDT is set to 0. With Ssdbltrp, if the new mode is U, VS, or VU,
+  // sstatus.SDT is set to 0, and if it is VU, vsstatus.SDT is also set to 0.
+  if (pm != PrivilegeMode::Machine)
+    {
+      bool needWrite = false;
+      if (mstatus_.bits_.MPRV)
+	{
+	  mstatus_.bits_.MPRV = 0;
+	  needWrite = true;
+	}
+      if (isRvsmdbltrp() and mstatus_.bits_.MDT)
+	{
+	  mstatus_.bits_.MDT = 0;
+	  needWrite = true;
+	}
+      if (isRvssdbltrp() and (pm == PrivilegeMode::User or vm) and mstatus_.bits_.SDT)
+	{
+	  mstatus_.bits_.SDT = 0;
+	  needWrite = true;
+	}
+      if (needWrite)
+	writeMstatus();
+
+      if (isRvssdbltrp() and vm and pm == PrivilegeMode::User and vsstatus_.bits_.SDT)
+	{
+	  vsstatus_.bits_.SDT = 0;
+	  pokeCsr(CsrNumber::VSSTATUS, vsstatus_.value_);
+	  recordCsrWrite(CsrNumber::VSSTATUS);
+	  updateCachedVsstatus();
+	}
+    }
+
+  // Restore privilege mode.
   setPrivilegeMode(pm);
 
   // Restore virtual mode.
-  bool vm = dcsrf.bits_.V;
   setVirtualMode(vm);
 
-  // Restore ELP.
+  // Restore ELP from dcsr.pelp, then set dcsr.pelp to NO_LP_EXPECTED (Sdext resume).
   if (isRvZicfilp())
-    setElp(isLandingPadEnabled(pm, vm)? dcsrf.bits_.PELP : false);
+    {
+      setElp(isLandingPadEnabled(pm, vm)? dcsrf.bits_.PELP : false);
+      if (dcsrf.bits_.PELP)
+	{
+	  dcsrf.bits_.PELP = 0;
+	  pokeCsr(CsrNumber::DCSR, dcsrf.value_);
+	  recordCsrWrite(CsrNumber::DCSR);
+	}
+    }
 }
 
 
@@ -12078,7 +12590,7 @@ Hart<URV>::execJalr(const DecodedInst* di)
       lastBranchTaken_ = true;
       if (isRvZicfilp())
         {
-          if (isLandingPadEnabled(privMode_, virtMode_))
+          if (isLandingPadEnabled(privilegeMode(), virtMode()))
             setElp((di->op1() != 1) and (di->op1() != 5) and (di->op1() != 7));
         }
     }
@@ -12385,14 +12897,14 @@ Hart<URV>::execEcall(const DecodedInst*)
       return;
     }
 
-  if (privMode_ == PrivilegeMode::Machine)
+  if (mPriv())
     initiateException(ExceptionCause::M_ENV_CALL, currPc_, 0);
-  else if (privMode_ == PrivilegeMode::Supervisor)
+  else if (sPriv() or vsPriv())
     {
-      auto ec = (virtMode_)? ExceptionCause::VS_ENV_CALL : ExceptionCause::S_ENV_CALL;
+      auto ec = virtMode()? ExceptionCause::VS_ENV_CALL : ExceptionCause::S_ENV_CALL;
       initiateException(ec, currPc_, 0);
     }
-  else if (privMode_ == PrivilegeMode::User)
+  else if (uPriv() or vuPriv())
     initiateException(ExceptionCause::U_ENV_CALL, currPc_, 0);
   else
     assert(0 and "Invalid privilege mode in execEcall");
@@ -12452,14 +12964,9 @@ Hart<URV>::execEbreak(const DecodedInst* di)
       bool ebvs = fields.bits_.EBREAKVS;
       bool ebvu = fields.bits_.EBREAKVU;
 
-      using PM = PrivilegeMode;
+      bool hit = (ebm and mPriv()) or (ebs and sPriv()) or (ebu and uPriv());
 
-      bool hit = ( (ebm and privMode_ == PM::Machine) or
-		   (ebs and privMode_ == PM::Supervisor) or
-		   (ebu and privMode_ == PM::User) );
-
-      hit = hit or ( virtMode_ and ( (ebvs and privMode_ == PM::Supervisor) or
-                                     (ebvu and privMode_ == PM::User) ) );
+      hit = hit or (ebvs and vsPriv()) or (ebvu and vuPriv());
 
       // Should we do if we are debug-mode single stepping?
       if (hit)
@@ -12495,40 +13002,46 @@ Hart<URV>::execSfence_vma(const DecodedInst* di)
       return;
     }
 
-  if (privMode_ == PrivilegeMode::User)
+  if (vuPriv())
     {
-      if (virtMode_)
-	virtualInst(di);  // VU mode.
-      else
-	illegalInst(di);
+      virtualInst(di);  // VU mode.
       return;
     }
 
-  bool tvm = virtMode_ ? hstatus_.bits_.VTVM : mstatus_.bits_.TVM;
-  if (tvm and privMode_ == PrivilegeMode::Supervisor)
+  if (uPriv())
     {
-      if (virtMode_)
-	virtualInst(di);
-      else
-	illegalInst(di);
+      illegalInst(di);
       return;
     }
 
-  auto& tlb = virtMode_ ? virtMem_.vsTlb_ : virtMem_.tlb_;
+  bool tvm = virtMode() ? hstatus_.bits_.VTVM : mstatus_.bits_.TVM;
+  if (tvm)
+    {
+      if (vsPriv())
+	{ virtualInst(di); return; }
+      if (sPriv())
+	{ illegalInst(di); return; }
+    }
+
+  auto& tlb = virtMode() ? virtMem_.vsTlb_ : virtMem_.tlb_;
   auto vmid = virtMem_.vmid();
   uint32_t wid = steeEnabled_? stee_.secureWorld() : 0;
 
+  // Bits of rs2 above the implemented ASID bits (of vsatp when V=1) are ignored.
+  auto satp = csRegs_.findCsr(virtMode() ? CsrNumber::VSATP : CsrNumber::SATP);
+  URV asidMask = satp ? SatpFields<URV>(satp->getWriteMask()).bits_.ASID : 0;
+
   if (di->op0() == 0 and di->op1() == 0)
     {
-      if (virtMode_)
+      if (virtMode())
         tlb.invalidateVmid(vmid, wid);
       else
         tlb.invalidate();
     }
   else if (di->op0() == 0 and di->op1() != 0)
     {
-      URV asid = intRegs_.read(di->op1());
-      if (virtMode_)
+      URV asid = intRegs_.read(di->op1()) & asidMask;
+      if (virtMode())
         tlb.invalidateAsidVmid(asid, vmid, wid);
       else
         tlb.invalidateAsid(asid, wid);
@@ -12537,7 +13050,7 @@ Hart<URV>::execSfence_vma(const DecodedInst* di)
     {
       URV addr = intRegs_.read(di->op0());
       uint64_t vpn = virtMem_.pageNumber(addr);
-      if (virtMode_)
+      if (virtMode())
         tlb.invalidateVirtualPageVmid(vpn, vmid, wid);
       else
         tlb.invalidateVirtualPage(vpn, wid);
@@ -12546,9 +13059,9 @@ Hart<URV>::execSfence_vma(const DecodedInst* di)
     {
       URV addr = intRegs_.read(di->op0());
       uint64_t vpn = virtMem_.pageNumber(addr);
-      URV asid = intRegs_.read(di->op1());
+      URV asid = intRegs_.read(di->op1()) & asidMask;
 
-      if (virtMode_)
+      if (virtMode())
         tlb.invalidateVirtualPageAsidVmid(vpn, asid, vmid, wid);
       else
         tlb.invalidateVirtualPageAsid(vpn, asid, wid);
@@ -12579,9 +13092,9 @@ template <typename URV>
 void
 Hart<URV>::execSinval_vma(const DecodedInst* di)
 {
-  if (not isRvs() or not isRvsvinval() or privMode_ < PrivilegeMode::Supervisor)
+  if (not isRvs() or not isRvsvinval() or privilegeMode() < PrivilegeMode::Supervisor)
    {
-      if (virtMode_ and privMode_ == PrivilegeMode::User and isRvsvinval())
+      if (vuPriv() and isRvsvinval())
 	virtualInst(di);
       else
 	illegalInst(di);
@@ -12595,9 +13108,9 @@ template <typename URV>
 void
 Hart<URV>::execSfence_w_inval(const DecodedInst* di)
 {
-  if (not isRvs() or not isRvsvinval() or privMode_ < PrivilegeMode::Supervisor)
+  if (not isRvs() or not isRvsvinval() or privilegeMode() < PrivilegeMode::Supervisor)
     {
-      if (virtMode_ and privMode_ == PrivilegeMode::User and isRvsvinval())
+      if (vuPriv() and isRvsvinval())
 	virtualInst(di);
       else
 	illegalInst(di);
@@ -12610,9 +13123,9 @@ template <typename URV>
 void
 Hart<URV>::execSfence_inval_ir(const DecodedInst* di)
 {
-  if (not isRvs() or not isRvsvinval() or privMode_ < PrivilegeMode::Supervisor)
+  if (not isRvs() or not isRvsvinval() or privilegeMode() < PrivilegeMode::Supervisor)
     {
-      if (virtMode_ and privMode_ == PrivilegeMode::User and isRvsvinval())
+      if (vuPriv() and isRvsvinval())
 	virtualInst(di);
       else
 	illegalInst(di);
@@ -12625,7 +13138,7 @@ template <typename URV>
 void
 Hart<URV>::execMret(const DecodedInst* di)
 {
-  if (privMode_ < PrivilegeMode::Machine or (debugMode_ and debugModeXretIllegal_))
+  if (privilegeMode() < PrivilegeMode::Machine or (debugMode_ and debugModeXretIllegal_))
     {
       illegalInst(di);
       return;
@@ -12639,7 +13152,8 @@ Hart<URV>::execMret(const DecodedInst* di)
 
   // 1. Restore privilege mode, interrupt enable, and virtual mode.
   auto savedMode = PrivilegeMode(mstatus_.bits_.MPP);
-  bool savedVirt = mstatus_.bits_.MPV;
+  // MPV is ignored when MPP is M: V remains 0.
+  bool savedVirt = mstatus_.bits_.MPV and savedMode != PrivilegeMode::Machine;
 
   // 1.1 Restore MIE.
   mstatus_.bits_.MIE = mstatus_.bits_.MPIE;
@@ -12685,6 +13199,17 @@ Hart<URV>::execMret(const DecodedInst* di)
   writeMstatus();
   updateCachedMstatus();
 
+  // Ssdbltrp: MRET to VU-mode also clears vsstatus.SDT (machine.adoc: "Additionally,
+  // if it is VU, then vsstatus.SDT is also set to 0.") pokeCsr reloads mstatus_ from
+  // MSTATUS, dropping changes not yet written back: this follows the write-back above.
+  if (isRvssdbltrp() and savedVirt and savedMode == PrivilegeMode::User and vsstatus_.bits_.SDT)
+    {
+      vsstatus_.bits_.SDT = 0;
+      pokeCsr(CsrNumber::VSSTATUS, vsstatus_.value_);
+      recordCsrWrite(CsrNumber::VSSTATUS);
+      updateCachedVsstatus();
+    }
+
   // Smnip: on mret, restore mithreshold from mistatus.pithreshprio (9-bit, [16:8]).
   if (extensionIsEnabled(RvExtension::Smnip) and aclic_ and aclic_->isMnipEnabled())
     {
@@ -12698,7 +13223,7 @@ Hart<URV>::execMret(const DecodedInst* di)
 
   // 2. Restore program counter from MEPC.
   URV epc = 0;
-  if (not csRegs_.readSignExtend(CsrNumber::MEPC, privMode_, epc))
+  if (not csRegs_.readSignExtend(CsrNumber::MEPC, privilegeMode(), epc))
     assert(0 && "Error: Assertion failed");
   setPc(epc);
 
@@ -12709,9 +13234,10 @@ Hart<URV>::execMret(const DecodedInst* di)
   // 4. Update privilege mode.
   setPrivilegeMode(savedMode);
 
-  // Smctr/Ssctr: record this trap return (TYPE 3). MRET only executes in M-mode (privMode_ <
-  // Machine is illegal above), so the source side is always (Machine, virt=false); M-mode is
-  // never virtualized, so no savedVirt-vs-virtMode_ asymmetry applies here (contrast execSret).
+  // Smctr/Ssctr: record this trap return (TYPE 3). MRET only executes in M-mode
+  // (privMode < Machine is illegal above), so the source side is always (Machine,
+  // virt=false); M-mode is never virtualized, so no savedVirt-vs-virtMode asymmetry
+  // applies here (contrast execSret).
   if (isRvsmctr() or isRvssctr())
     ctrRecordTrapReturn(PrivilegeMode::Machine, false, savedMode, savedVirt, currPc_, epc);
 }
@@ -12727,32 +13253,34 @@ Hart<URV>::execSret(const DecodedInst* di)
       return;
     }
 
-  if (privMode_ < PrivilegeMode::Supervisor)
+  if (vuPriv())
     {
-      if (virtMode_)
-	virtualInst(di);
-      else
-	illegalInst(di);
+      virtualInst(di);
+      return;
+    }
+
+  if (uPriv())
+    {
+      illegalInst(di);
       return;
     }
 
   // Smctr/Ssctr: capture the trap-return source mode/virt (the handler mode executing this
-  // SRET) before anything below mutates privMode_/virtMode_. SRET may execute from M-mode or
+  // SRET) before anything below mutates privMode/virtMode. SRET may execute from M-mode or
   // S-mode (the privilege-floor check above only requires >= Supervisor).
-  PrivilegeMode ctrSrcMode = privMode_;
-  bool ctrSrcVirt = virtMode_;
+  PrivilegeMode ctrSrcMode = privilegeMode();
+  bool ctrSrcVirt = virtMode();
 
   // If MSTATUS.TSR is 1 then sret is illegal in supervisor mode.
-  bool tsr = virtMode_? hstatus_.bits_.VTSR : mstatus_.bits_.TSR;
+  bool tsr = virtMode() ? hstatus_.bits_.VTSR : mstatus_.bits_.TSR;
   URV mstatus = csRegs_.peekMstatus();
   MstatusFields<URV> mfields(mstatus);
-  if (tsr and privMode_ == PrivilegeMode::Supervisor)
+  if (tsr)
     {
-      if (virtMode_)
-	virtualInst(di);
-      else
-	illegalInst(di);
-      return;
+      if (vsPriv())
+	{ virtualInst(di); return; }
+      if (sPriv())
+	{ illegalInst(di); return; }
     }
 
   if (breakpOrEnterDebugTripped())
@@ -12761,7 +13289,7 @@ Hart<URV>::execSret(const DecodedInst* di)
   // Restore privilege mode and interrupt enable by getting
   // current value of SSTATUS, ...
   URV value = 0;
-  if (not csRegs_.read(CsrNumber::SSTATUS, privMode_, value))
+  if (not csRegs_.read(CsrNumber::SSTATUS, privilegeMode(), value))
     {
       illegalInst(di);
       return;
@@ -12770,7 +13298,8 @@ Hart<URV>::execSret(const DecodedInst* di)
   // ... updating/unpacking its fields,
   MstatusFields<URV> fields(value);
   PrivilegeMode savedMode = fields.bits_.SPP? PrivilegeMode::Supervisor : PrivilegeMode::User;
-  bool savedVirt = hstatus_.bits_.SPV;
+  // HSTATUS does not exist when H is disabled (e.g. misa.H cleared): ignore a stale SPV.
+  bool savedVirt = isRvh() and hstatus_.bits_.SPV;
 
   // Restore SIE.
   fields.bits_.SIE = fields.bits_.SPIE;
@@ -12787,13 +13316,13 @@ Hart<URV>::execSret(const DecodedInst* di)
   // Set ELP.
   if (isRvZicfilp())
     {
-      bool nextVirt = virtMode_ or hstatus_.bits_.SPV; // Virt mode after sret.
+      bool nextVirt = virtMode() or savedVirt; // Virt mode after sret.
       setElp(isLandingPadEnabled(savedMode, nextVirt)? fields.bits_.SPELP : false);
       fields.bits_.SPELP = 0;
     }
 
   // ... and putting it back
-  if (not csRegs_.write(CsrNumber::SSTATUS, privMode_, fields.value_))
+  if (not csRegs_.write(CsrNumber::SSTATUS, privilegeMode(), fields.value_))
     assert(0 && "Error: Assertion failed");
 
   // Clear MPRV (priv spec: if y≠M, xRET sets MPRV=0). For sret, y (SSTATUS.spp) is always
@@ -12821,32 +13350,47 @@ Hart<URV>::execSret(const DecodedInst* di)
   // Smdbltrp: SRET when executed in M-mode clears MDT (spec machine.html
   // line 1409-1411: "The MRET and SRET instructions, when executed in
   // M-mode, set the MDT bit to 0.")
-  // Note: privMode_ here is the mode BEFORE the SRET (still M-mode if
+  // Note: privMode here is the mode BEFORE the SRET (still M-mode if
   // this SRET was executed from M-mode).
-  if (isRvsmdbltrp() and privMode_ == PrivilegeMode::Machine)
+  if (isRvsmdbltrp() and mPriv())
     {
       mstatus_.bits_.MDT = 0;
       writeMstatus();
     }
 
-  // Ssdbltrp: SRET clears sstatus.SDT (supervisor.adoc §SRET).
+  // Ssdbltrp: SRET clears sstatus.SDT (supervisor.adoc §SRET), which is vsstatus.SDT in
+  // VS-mode. SRET in HS-mode or M-mode into VU-mode also clears vsstatus.SDT
+  // (hypervisor.adoc §SRET, machine.adoc vsstatus_sdt_clr_mret_sret).
   if (isRvssdbltrp())
     {
-      mstatus_.bits_.SDT = 0;
-      writeMstatus();
+      if (not virtMode())
+        {
+          mstatus_.bits_.SDT = 0;
+          writeMstatus();
+        }
+      // vsstatus_ reads SDT as 0 while henvcfg.DTE is 0: skipping the poke then keeps
+      // the value SDT holds, which the poke would clear.
+      bool toVu = not virtMode() and savedVirt and savedMode == PrivilegeMode::User;
+      if ((virtMode() or toVu) and vsstatus_.bits_.SDT)
+        {
+          vsstatus_.bits_.SDT = 0;
+          pokeCsr(CsrNumber::VSSTATUS, vsstatus_.value_);
+          recordCsrWrite(CsrNumber::VSSTATUS);
+          updateCachedVsstatus();
+        }
     }
 
   // Clear hstatus.spv if sret executed in M/S modes.
-  if (not virtMode_ and savedVirt)
+  if (not virtMode() and savedVirt)
     {
       hstatus_.bits_.SPV = 0;
-      if (not csRegs_.write(CsrNumber::HSTATUS, privMode_, hstatus_.value_))
+      if (not csRegs_.write(CsrNumber::HSTATUS, privilegeMode(), hstatus_.value_))
 	assert(0 && "Error: Assertion failed");
     }
 
   // Restore program counter from SEPC.
   URV epc;
-  if (not csRegs_.read(CsrNumber::SEPC, privMode_, epc))
+  if (not csRegs_.read(CsrNumber::SEPC, privilegeMode(), epc))
     {
       illegalInst(di);
       return;
@@ -12854,7 +13398,7 @@ Hart<URV>::execSret(const DecodedInst* di)
   setPc(epc);
 
   // Update virtual mode.
-  if (not virtMode_)
+  if (not virtMode())
     setVirtualMode(savedVirt);
 
   // Update privilege mode.
@@ -12878,7 +13422,7 @@ void
 Hart<URV>::execMnret(const DecodedInst* di)
 {
   if (not extensionIsEnabled(RvExtension::Smrnmi) or
-      privMode_ < PrivilegeMode::Machine or (debugMode_ and debugModeXretIllegal_))
+      privilegeMode() < PrivilegeMode::Machine or (debugMode_ and debugModeXretIllegal_))
     {
       illegalInst(di);
       return;
@@ -12903,7 +13447,7 @@ Hart<URV>::execMnret(const DecodedInst* di)
 
   // Restore PC
   URV epc = 0;
-  csRegs_.read(CsrNumber::MNEPC, privMode_, epc);
+  csRegs_.read(CsrNumber::MNEPC, privilegeMode(), epc);
   setPc(epc);
 
   // Restore virtual mode
@@ -12935,14 +13479,25 @@ Hart<URV>::execMnret(const DecodedInst* di)
 	}
       if (needWrite)
 	writeMstatus();
+
+      // Ssdbltrp: MNRET to VU-mode also clears vsstatus.SDT. As in execMret, this
+      // follows the write-back of mstatus.
+      if (isRvssdbltrp() and savedVirt and savedMode == PrivilegeMode::User and
+	  vsstatus_.bits_.SDT)
+	{
+	  vsstatus_.bits_.SDT = 0;
+	  pokeCsr(CsrNumber::VSSTATUS, vsstatus_.value_);
+	  recordCsrWrite(CsrNumber::VSSTATUS);
+	  updateCachedVsstatus();
+	}
     }
 
   // Restore privilege mode
   setPrivilegeMode(savedMode);
 
   // Smctr/Ssctr: record this trap return (TYPE 3). MNRET only ever executes in M-mode
-  // (privMode_ < Machine is illegal above), and M-mode is never virtualized, so the source
-  // side is always (Machine, virt=false) -- no savedVirt-vs-virtMode_ asymmetry (contrast
+  // (privMode < Machine is illegal above), and M-mode is never virtualized, so the source
+  // side is always (Machine, virt=false) -- no savedVirt-vs-virtMode asymmetry (contrast
   // execSret).
   if (isRvsmctr() or isRvssctr())
     ctrRecordTrapReturn(PrivilegeMode::Machine, false, savedMode, savedVirt, currPc_, epc);
@@ -12960,7 +13515,7 @@ Hart<URV>::execWfi(const DecodedInst* di)
 
   // VU-mode with TW=0 has no bounded-time exception. Always trap;
   // wfi_stall_exception does not apply.
-  if (virtMode_ and pm == PM::User and not tw)
+  if (vuPriv() and not tw)
     {
       virtualInst(di);
       return;
@@ -12988,13 +13543,13 @@ Hart<URV>::execWfi(const DecodedInst* di)
   if (not wfiStallException_)
     return;
 
-  if (tw or (pm == PM::User and isRvs() and not virtMode_))
+  if (tw or (uPriv() and isRvs()))
     {
       // TW=1 in less than M, or U-mode with S implemented: illegal unless WFI
       // completed within the bound.
       illegalInst(di);
     }
-  else if (virtMode_ and pm == PM::Supervisor and vtw)
+  else if (vsPriv() and vtw)
     {
       // VS-mode, VTW=1, TW=0: virtual unless completed within the bound.
       virtualInst(di);
@@ -13024,16 +13579,16 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
   using PM = PrivilegeMode;
   using CN = CsrNumber;
 
-  auto uMode = privMode_ == PM::User;
+  auto uMode = privilegeMode() == PM::User;
 
   // Custom CSRs may be configured to trap in virtual mode. The STATEEN C bit has
   // priority: MSTATEEN gating raises illegal-instruction and HSTATEEN/SSTATEEN gating
   // raises virtual-instruction.
-  if (bool illegal = true; virtMode_ and csRegs_.trapsInVirtualMode(csr, illegal))
+  if (bool illegal = true; virtMode() and csRegs_.trapsInVirtualMode(csr, illegal))
     {
       if (not csRegs_.isStateEnabled(csr, PM::Supervisor, false))
         illegal = true;
-      else if (not csRegs_.isStateEnabled(csr, privMode_, true))
+      else if (not csRegs_.isStateEnabled(csr, privilegeMode(), true))
         illegal = false;
 
       if (illegal)
@@ -13049,7 +13604,7 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
   // in which case illegal-instruction takes priority (smctr.adoc L407). Guarded on the CSR
   // actually being implemented so a disabled/unimplemented Ssctr still falls through to the
   // ordinary not-implemented handling in doCsrRead/doCsrWrite.
-  if (csr == CN::SCTRDEPTH and virtMode_ and csRegs_.getImplementedCsr(CN::SCTRDEPTH))
+  if (csr == CN::SCTRDEPTH and virtMode() and csRegs_.getImplementedCsr(CN::SCTRDEPTH))
     {
       if (csRegs_.stateenOn_)
         {
@@ -13074,12 +13629,12 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
           return false;
         }
 
-      if (privMode_ != PM::Machine)
+      if (not mPriv())
         {
-          auto mappedCsr = csRegs_.getImplementedCsr(csr, virtMode_);
+          auto mappedCsr = csRegs_.getImplementedCsr(csr, virtMode());
           auto csrn = mappedCsr? mappedCsr->getNumber() : csr;
 
-          if (virtMode_)
+          if (virtMode())
             {
               // Section 5.5 of privileged spec. If CSRIND is 1, VS/VU access to
               // vsiselect/vsireg and VU access to sireg should ignore other stateen bits.
@@ -13116,7 +13671,7 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
             }
 
           // Section 2.5 of AIA. Check if MSTATEEN disallows access.
-          if (not csRegs_.isStateEnabled(csrn, PM::Machine, false /*virtMode_*/))
+          if (not csRegs_.isStateEnabled(csrn, PM::Machine, false /*virtMode*/))
             {
               illegalInst(di);  // Not enabled in MSTATEEN.
               return false;
@@ -13134,16 +13689,15 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
               auto sel = vsisel->read();
               if (sel >= 0x40 and sel <= 0x5f)
                 {
-                  bool isVsireg = csr >= CN::VSIREG and csr <= CN::VSIREG6;
-                  bool sorm = privMode_ == PM::Machine or (privMode_ == PM::Supervisor and not virtMode_);
+                  bool isVsireg = isVsiregCsr(csr);
+                  bool sorm = mPriv() or sPriv();
                   if (isVsireg and sorm)
                     {
                       illegalInst(di);
                       return false;
                     }
-                  bool isSireg = csr >= CN::SIREG and csr <= CN::SIREG6;
-                  bool vs = privMode_ == PM::Supervisor and virtMode_;
-                  if (isSireg and vs)
+                  bool isSireg = isSiregCsr(csr);
+                  if (isSireg and vsPriv())
                     {
                       if (csRegs_.menvcfgCde())
                         virtualInst(di);
@@ -13155,7 +13709,7 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
             }
 
           // Section 2.5 of AIA. Check if MSTATEEN/HSTATEEN allow access.
-          if (csRegs_.stateenOn_ and virtMode_ and (isSiregCsr(csr) or csr == CN::SISELECT))
+          if (csRegs_.stateenOn_ and virtMode() and (isSiregCsr(csr) or csr == CN::SISELECT))
             {
               auto hstateen0 = csRegs_.read64(CsrNumber::HSTATEEN0);
               Mstateen0Fields fields{hstateen0};
@@ -13172,8 +13726,8 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
   // illegal-instruction. The inner AIA block above only runs for non-Machine modes.
   if (csRegs_.smcdelegOn())
     {
-      bool isVsireg = csr >= CN::VSIREG and csr <= CN::VSIREG6;
-      if (isVsireg and privMode_ == PM::Machine)
+      bool isVsireg = isVsiregCsr(csr);
+      if (isVsireg and mPriv())
         {
           if (auto vsisel = csRegs_.getImplementedCsr(CN::VSISELECT); vsisel)
             {
@@ -13187,12 +13741,17 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
         }
     }
 
-  // Check if HS qualified (section 9.6.1 of privileged spec).
+  // Check if HS qualified (section 9.6.1 of privileged spec). This assumes mstatus.TVM=0,
+  // so skip the TVM check of isCsrWriteable for SATP and HGATP.
   bool hsq = isRvs() and csRegs_.isReadable(csr, PM::Supervisor, false /*virtMode*/);
   if (isWrite)
-    hsq = hsq and isCsrWriteable(csr, PM::Supervisor, false /*virtMode*/);
+    {
+      bool tvmCsr = csr == CN::SATP or csr == CN::HGATP;
+      hsq = hsq and (tvmCsr ? csRegs_.isWriteable(csr, PM::Supervisor, false /*virtMode*/)
+                            : isCsrWriteable(csr, PM::Supervisor, false /*virtMode*/));
+    }
 
-  if (virtMode_)
+  if (virtMode())
     {
       if (isRvaia() and ((isVsiregCsr(csr) or csr == CN::VSISELECT) or
                          (uMode and (isSiregCsr(csr) or csr == CN::SISELECT))))
@@ -13225,7 +13784,7 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
           return false;
         }
       if (csRegs_.isHypervisor(csr) or
-          (uMode and not csRegs_.isReadable(csr, PM::User, virtMode_)))
+          (uMode and not csRegs_.isReadable(csr, PM::User, virtMode())))
 	{
 	  assert(not csRegs_.isHighHalf(csr) or sizeof(URV) == 4);
 	  if (hsq)
@@ -13236,9 +13795,9 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
         }
     }
 
-  if (isWrite and not isCsrWriteable(csr, privMode_, virtMode_))
+  if (isWrite and not isCsrWriteable(csr, privilegeMode(), virtMode()))
     {
-      if (virtMode_)
+      if (virtMode())
 	{
 	  if (csr == CsrNumber::SATP)
 	    virtualInst(di);
@@ -13246,7 +13805,7 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
 	    {
 	      if (csRegs_.isHighHalf(csr) and sizeof(URV) > 4)
 		hsq = false;
-	      if (hsq) virtualInst(di); else illegalInst(di);
+	      if (hsq or vsSiregInaccessible(csr)) virtualInst(di); else illegalInst(di);
 	    }
 	}
       else
@@ -13256,25 +13815,24 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
 
 
   // Section 2.3 of AIA, lower priority than stateen. Doesn't follow normal hs-qualified rules.
-  if (isRvaia() and imsicTrap(di, csr, virtMode_))
+  if (isRvaia() and imsicTrap(di, csr, virtMode()))
     return false;
 
-  if (csr == CN::SATP and privMode_ == PM::Supervisor)
+  if (csr == CN::SATP)
     {
-      if (mstatus_.bits_.TVM and not virtMode_)
+      if (mstatus_.bits_.TVM and sPriv())
 	{
 	  illegalInst(di);
 	  return false;
 	}
-      if (hstatus_.bits_.VTVM and virtMode_)
+      if (hstatus_.bits_.VTVM and vsPriv())
 	{
 	  virtualInst(di);
 	  return false;
 	}
     }
 
-  if (csr == CN::HGATP and privMode_ == PM::Supervisor and not virtMode_)
-    if (mstatus_.bits_.TVM)
+  if (csr == CN::HGATP and sPriv() and mstatus_.bits_.TVM)
       {
 	illegalInst(di);
 	return false;
@@ -13302,15 +13860,15 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
           illegalInst(di);
           return false;
         }
-      if (privMode_ != PM::Machine)
+      if (not mPriv())
         {
           bool sseed = false, useed = false;
           if (not csRegs_.mseccfgSeed(sseed, useed))
             return false;
-          bool avail = (privMode_ == PM::User and not virtMode_)? useed : sseed;
+          bool avail = uPriv() ? useed : sseed;
           if (not avail)
             {
-              if (virtMode_ and sseed) virtualInst(di); else illegalInst(di);
+              if (virtMode() and sseed) virtualInst(di); else illegalInst(di);
               return false;
             }
         }
@@ -13322,12 +13880,34 @@ Hart<URV>::checkCsrAccess(const DecodedInst* di, CsrNumber csr, bool isWrite)
 
 template <typename URV>
 bool
+Hart<URV>::vsSiregInaccessible(CsrNumber csr) const
+{
+  if (not virtMode() or not isSiregCsr(csr))
+    return false;
+  URV sel = 0;
+  if (not peekCsr(CsrNumber::VSISELECT, sel))
+    return false;
+  if (sel >= 0x70 and sel <= 0xff)
+    return true;
+  return sel >= 0x30 and sel <= 0x3f and csr != CsrNumber::SIREG;
+}
+
+
+template <typename URV>
+bool
 Hart<URV>::doCsrRead(const DecodedInst* di, CsrNumber csr, bool isWrite, URV& value)
 {
   if (not checkCsrAccess(di, csr, isWrite))
     return false;
 
-  if (csRegs_.read(csr, privMode_, value))
+  // The run loops re-evaluate the timer-driven MIP bits only when an interrupt could be
+  // taken. Bring them up to date before an interrupt-pending CSR is read so that, e.g.,
+  // mip.MTIP reads 1 once mtime >= mtimecmp even while mstatus.MIE = 0.
+  using CN = CsrNumber;
+  if ((csr == CN::MIP or csr == CN::SIP or csr == CN::VSIP or csr == CN::HIP) and not mipPoked_)
+    processTimerInterrupt();
+
+  if (csRegs_.read(csr, privilegeMode(), value))
     return true;
 
   // Check if HS qualified (section 9.6.1 of privileged spec).
@@ -13336,7 +13916,7 @@ Hart<URV>::doCsrRead(const DecodedInst* di, CsrNumber csr, bool isWrite, URV& va
   if (isWrite)
     hsq = hsq and isCsrWriteable(csr, PM::Supervisor, false /*virtMode*/);
 
-  if (virtMode_ and hsq )
+  if (virtMode() and (hsq or vsSiregInaccessible(csr)))
     virtualInst(di);  // HS qualified
   else
     illegalInst(di);
@@ -13350,17 +13930,18 @@ bool
 Hart<URV>::imsicTrap(const DecodedInst* di, CsrNumber csr, bool virtMode)
 {
   using CN = CsrNumber;
-  using PM = PrivilegeMode;
 
   // Smctr/Ssctr: sireg*/vsireg* with siselect/vsiselect in 0x200-0x2FF access the CTR
-  // entry registers, not the IMSIC (or ACLIC). Whether or not an IMSIC is configured,
-  // none of the checks below apply; the CTR access rules are enforced elsewhere.
+  // entry registers, and Smcdeleg: sireg* with siselect in 0x40-0x5F access counter
+  // state, not the IMSIC (or ACLIC). Whether or not an IMSIC is configured, none of the
+  // checks below apply; the CTR and Smcdeleg access rules are enforced elsewhere.
   if (isSiregCsr(csr) or isVsiregCsr(csr))
     {
       bool guestIreg = isVsiregCsr(csr) or (isSiregCsr(csr) and virtMode);
       CN iselect = guestIreg ? CN::VSISELECT : CN::SISELECT;
       URV sel = 0;
-      if (peekCsr(iselect, sel) and csRegs_.isCtrSelect(sel))
+      if (peekCsr(iselect, sel) and
+          (csRegs_.isCtrSelect(sel) or (not guestIreg and csRegs_.isCounterDelegSelect(sel))))
         return false;
     }
 
@@ -13381,7 +13962,7 @@ Hart<URV>::imsicTrap(const DecodedInst* di, CsrNumber csr, bool virtMode)
 
       if (isIregCsr(csr))
         {
-          if (privMode_ == PM::User and not virtMode_)  // U mode
+          if (uPriv())  // U mode
             {
               illegalInst(di);
               return true;
@@ -13397,8 +13978,8 @@ Hart<URV>::imsicTrap(const DecodedInst* di, CsrNumber csr, bool virtMode)
               return true;
             }
 
-          bool isVs = (privMode_ == PM::Supervisor and virtMode_);  // VS mode
-          bool isMhs = (privMode_ != PM::User and not virtMode_);   // M or HS mode
+          bool isVs = vsPriv();  // VS mode
+          bool isMhs = mPriv() or sPriv();   // M or HS mode
 
           /// Check if value in xISELECT is for imsic.
           bool imsicSel = csRegs_.isImsicSelectStrict(iselect, sel);
@@ -13478,8 +14059,7 @@ Hart<URV>::imsicTrap(const DecodedInst* di, CsrNumber csr, bool virtMode)
 
         // From section 5.3, When mvien.SEIP is set, 0x70-0xFF are reserved and stopei
         // are reserved from S-mode.
-        bool isS = privMode_ == PM::Supervisor and not virtMode_;
-        if (isS and (csr == CN::STOPEI or isSiregCsr(csr)))
+        if (sPriv() and (csr == CN::STOPEI or isSiregCsr(csr)))
           {
             URV mvien = csRegs_.peekMvien();
             if ((mvien >> URV(InterruptCause::S_EXTERNAL)) & 1)
@@ -13535,6 +14115,12 @@ Hart<URV>::imsicTrap(const DecodedInst* di, CsrNumber csr, bool virtMode)
             }
         }
       // Valid ACLIC access — fall through to return true.
+    }
+  else if (csr == CN::MIREG and not virtMode and mPriv() and csRegs_.isIprioArraySelect(csRegs_.peekMiselect()))
+    {
+      // Smaia without an IMSIC: the machine-level iprio array exists (read-only zero).
+      // Odd selects of RV64 raise illegal instruction in CsRegs::readMireg/writeMireg.
+      return false;
     }
   else if (csr == CN::MTOPEI or csr == CN::STOPEI or csr == CN::VSTOPEI or
            isIregCsr(csr))
@@ -13617,13 +14203,17 @@ Hart<URV>::doCsrWrite(const DecodedInst* di, CsrNumber csr, URV val,
   if (not checkCsrAccess(di, csr, true /* isWrite */))
     return;
 
-  // Make auto-increment happen before CSR write for minstret and cycle.
-  if (csr == CsrNumber::MINSTRET or csr == CsrNumber::MINSTRETH)
-    if (minstretEnabled())
-      minstret_++;
-  if (csr == CsrNumber::MCYCLE or csr == CsrNumber::MCYCLEH)
-    if (mcycleEnabled())
-      cycleCount_++;
+  CsrNumber target = csrWriteTarget(csr, virtMode());
+
+  // Make auto-increment happen before CSR write for cycle. Not done for minstret: the
+  // write replaces the (half of the) counter instead of incrementing the whole 64-bit
+  // counter, which would carry into the other half on RV32.
+  bool incMinstret = (target == CsrNumber::MINSTRET or target == CsrNumber::MINSTRETH) and
+                     minstretEnabled();
+  bool incCycle = (target == CsrNumber::MCYCLE or target == CsrNumber::MCYCLEH) and
+                  mcycleEnabled();
+  if (incCycle)
+    cycleCount_++;
 
   updatePerformanceCountersForCsr(*di);
 
@@ -13633,7 +14223,12 @@ Hart<URV>::doCsrWrite(const DecodedInst* di, CsrNumber csr, URV val,
       auto misa = csRegs_.getImplementedCsr(csr);
       URV cMask = URV(1) << ('c' - 'a');
       if (misa and (misa->getWriteMask() & cMask) and (val & cMask) == 0)
-	return;  // Cannot turn-off C-extension if PC is not word aligned.
+        {
+          // Cannot turn-off C-extension if PC is not word aligned. Only the CSR write
+          // is suppressed: rd still gets the old value.
+          intRegs_.write(intReg, intRegVal);
+          return;
+        }
     }
 
   // Legalize HGATP. We do this here to avoid making CsRegs depend on VirtMem.
@@ -13659,8 +14254,10 @@ Hart<URV>::doCsrWrite(const DecodedInst* di, CsrNumber csr, URV val,
       auto mode = VirtMem::Mode(modeBits);
       if (not virtMem_.isModeSupported(mode))
         {
+          // Unsupported mode: Write has no effect, but rd still gets the old value.
           csRegs_.recordWrite(csr);
-          return;  // Unsupported mode: Write has no effect.
+          intRegs_.write(intReg, intRegVal);
+          return;
         }
     }
   else if (csr == CsrNumber::MENVCFG or csr == CsrNumber::SENVCFG or
@@ -13705,13 +14302,24 @@ Hart<URV>::doCsrWrite(const DecodedInst* di, CsrNumber csr, URV val,
 
   // Update CSR.
   auto lastVal = csRegs_.peek(csr);
-  if (not csRegs_.write(csr, privMode_, val))
+  bool written = csRegs_.write(csr, privilegeMode(), val);
+
+  // If minstret was written, compensate for the auto-increment that will be done by
+  // run, runUntilAddress or singleStep method. If the write failed, the instruction
+  // traps and counts as any trapping instruction does (nothing was incremented, so
+  // nothing to undo). Same for mcycle, which was incremented before the write.
+  if (incMinstret and written)
+    minstret_--;
+  if (incCycle)
+    cycleCount_--;
+
+  if (not written)
     {
       // Same HS-qualified illegal/virtual behavior as doCsrRead.
       using PM = PrivilegeMode;
       bool hsq = isRvs() and csRegs_.isReadable(csr, PM::Supervisor, false /*virtMode*/);
       hsq = hsq and isCsrWriteable(csr, PM::Supervisor, false /*virtMode*/);
-      if (virtMode_ and hsq)
+      if (virtMode() and (hsq or vsSiregInaccessible(csr)))
         virtualInst(di);
       else
         illegalInst(di);
@@ -13721,19 +14329,7 @@ Hart<URV>::doCsrWrite(const DecodedInst* di, CsrNumber csr, URV val,
   // Update integer register.
   intRegs_.write(intReg, intRegVal);
 
-  postCsrUpdate(csr, val, lastVal);
-
-  // Csr was written. If it was minstret, compensate for
-  // auto-increment that will be done by run, runUntilAddress or
-  // singleStep method.
-  if (csr == CsrNumber::MINSTRET or csr == CsrNumber::MINSTRETH)
-    if (minstretEnabled())
-      minstret_--;
-
-  // Same for mcycle.
-  if (csr == CsrNumber::MCYCLE or csr == CsrNumber::MCYCLEH)
-    if (mcycleEnabled())
-      cycleCount_--;
+  postCsrUpdate(target, val, lastVal);
 }
 
 
@@ -13806,7 +14402,7 @@ Hart<URV>::execCsrrw(const DecodedInst* di)
   // supervisor external interrupt is delegated.
   using IC = InterruptCause;
   if (csr == CsrNumber::MIP or
-      (not virtMode_ and csr == CsrNumber::SIP and
+      (not virtMode() and csr == CsrNumber::SIP and
           (csRegs_.peekMideleg() & (URV(1) << URV(IC::S_EXTERNAL)))))
     prev = csRegs_.overrideWithSeiPinAndMvip(prev);
 
@@ -13856,7 +14452,7 @@ Hart<URV>::execCsrrs(const DecodedInst* di)
   // When determining next value, we check the MVIP bit.
   using IC = InterruptCause;
   if (csr == CsrNumber::MIP or
-      (not virtMode_ and csr == CsrNumber::SIP and
+      (not virtMode() and csr == CsrNumber::SIP and
             (csRegs_.peekMideleg() & (URV(1) << URV(IC::S_EXTERNAL)))))
     prev = csRegs_.overrideWithMvip(prev);
 
@@ -13865,7 +14461,7 @@ Hart<URV>::execCsrrs(const DecodedInst* di)
 
   // When determining read value, we check both Mvip and SEI pin.
   if (csr == CsrNumber::MIP or
-      (not virtMode_ and csr == CsrNumber::SIP and
+      (not virtMode() and csr == CsrNumber::SIP and
             (csRegs_.peekMideleg() & (URV(1) << URV(IC::S_EXTERNAL)))))
     prev = csRegs_.overrideWithSeiPin(prev);
 
@@ -13919,7 +14515,7 @@ Hart<URV>::execCsrrc(const DecodedInst* di)
 
   using IC = InterruptCause;
   if (csr == CsrNumber::MIP or
-      (not virtMode_ and csr == CsrNumber::SIP and
+      (not virtMode() and csr == CsrNumber::SIP and
             (csRegs_.peekMideleg() & (URV(1) << URV(IC::S_EXTERNAL)))))
     prev = csRegs_.overrideWithMvip(prev);
 
@@ -13927,7 +14523,7 @@ Hart<URV>::execCsrrc(const DecodedInst* di)
   URV next = prev & ~andMask;
 
   if (csr == CsrNumber::MIP or
-      (not virtMode_ and csr == CsrNumber::SIP and
+      (not virtMode() and csr == CsrNumber::SIP and
             (csRegs_.peekMideleg() & (URV(1) << URV(IC::S_EXTERNAL)))))
     prev = csRegs_.overrideWithSeiPin(prev);
 
@@ -13977,7 +14573,7 @@ Hart<URV>::execCsrrwi(const DecodedInst* di)
   // supervisor external interrupt is delegated.
   using IC = InterruptCause;
   if (csr == CsrNumber::MIP or
-      (not virtMode_ and csr == CsrNumber::SIP and
+      (not virtMode() and csr == CsrNumber::SIP and
             (csRegs_.peekMideleg() & (URV(1) << URV(IC::S_EXTERNAL)))))
     prev = csRegs_.overrideWithSeiPinAndMvip(prev);
 
@@ -14026,7 +14622,7 @@ Hart<URV>::execCsrrsi(const DecodedInst* di)
   // supervisor external interrupt is delegated.
   using IC = InterruptCause;
   if (csr == CsrNumber::MIP or
-      (not virtMode_ and csr == CsrNumber::SIP and
+      (not virtMode() and csr == CsrNumber::SIP and
             (csRegs_.peekMideleg() & (URV(1) << URV(IC::S_EXTERNAL)))))
     prev = csRegs_.overrideWithMvip(prev);
 
@@ -14034,7 +14630,7 @@ Hart<URV>::execCsrrsi(const DecodedInst* di)
   URV next = prev | orMask;
 
   if (csr == CsrNumber::MIP or
-      (not virtMode_ and csr == CsrNumber::SIP and
+      (not virtMode() and csr == CsrNumber::SIP and
             (csRegs_.peekMideleg() & (URV(1) << URV(IC::S_EXTERNAL)))))
     prev = csRegs_.overrideWithSeiPin(prev);
 
@@ -14089,7 +14685,7 @@ Hart<URV>::execCsrrci(const DecodedInst* di)
 
   using IC = InterruptCause;
   if (csr == CsrNumber::MIP or
-      (not virtMode_ and csr == CsrNumber::SIP and
+      (not virtMode() and csr == CsrNumber::SIP and
             (csRegs_.peekMideleg() & (URV(1) << URV(IC::S_EXTERNAL)))))
     prev = csRegs_.overrideWithMvip(prev);
 
@@ -14097,7 +14693,7 @@ Hart<URV>::execCsrrci(const DecodedInst* di)
   URV next = prev & ~andMask;
 
   if (csr == CsrNumber::MIP or
-      (not virtMode_ and csr == CsrNumber::SIP and
+      (not virtMode() and csr == CsrNumber::SIP and
             (csRegs_.peekMideleg() & (URV(1) << URV(IC::S_EXTERNAL)))))
     prev = csRegs_.overrideWithSeiPin(prev);
 
@@ -14157,7 +14753,8 @@ template <typename URV>
 ExceptionCause
 Hart<URV>::determineStoreException(uint64_t& addr1, uint64_t& addr2,
                                    uint64_t& gaddr1, uint64_t& gaddr2,
-				   unsigned stSize, bool hyper, bool amo)
+				   unsigned stSize, bool hyper, bool amo,
+                                   bool isSc, unsigned elemIx, bool moreFields)
 {
   // NOLINTNEXTLINE(modernize-use-auto)
   uint64_t va1 = URV(addr1); // Virtual address. Truncate to 32-bits in 32-bit mode.
@@ -14175,6 +14772,7 @@ Hart<URV>::determineStoreException(uint64_t& addr1, uint64_t& addr2,
 
   auto [pm, virt] = effLdStMode(hyper);
 
+  uint64_t unmaskedVa = va1;
   ldStFaultAddr_ = addr1 = gaddr1 = va1 = applyPointerMask(va1, false, hyper);
   addr2 = gaddr2 = va2 = va1;
 
@@ -14183,7 +14781,8 @@ Hart<URV>::determineStoreException(uint64_t& addr1, uint64_t& addr2,
     {
       if (misalHasPriority_ and not misalDataOk_)
 	return ExceptionCause::STORE_ADDR_MISAL;
-      va2 = (va1 + stSize - 1) & ~alignMask;
+      // Pointer masking applies to each part of a misaligned access separately.
+      va2 = applyPointerMask(URV((unmaskedVa + stSize - 1) & ~alignMask), false, hyper);  // Wrap at 2^XLEN.
     }
 
   setMemProtAccIsFetch(false);
@@ -14193,7 +14792,11 @@ Hart<URV>::determineStoreException(uint64_t& addr1, uint64_t& addr2,
   // True if a misaligned access is within a misaligned atomicity granule.
   bool inMag = false;
 
-  auto checkPa = [this, pm, stSize, misal, amo, va1, va2, &inMag] (uint64_t va, uint64_t& pa, Pma& pma, bool lower) -> EC {
+  // Page-based memory type of each part (a misaligned access may cross into a page
+  // with a different PBMT).
+  auto pbmt1 = VirtMem::Pbmt::None, pbmt2 = VirtMem::Pbmt::None;
+
+  auto checkPa = [this, pm, stSize, misal, amo, isSc, va1, va2, &inMag, &pbmt1, &pbmt2] (uint64_t va, uint64_t& pa, Pma& pma, bool lower) -> EC {
     ldStFaultAddr_ = va;
 
     // A misaligned access is checked as a lower part that does not cross the alignment
@@ -14208,7 +14811,8 @@ Hart<URV>::determineStoreException(uint64_t& addr1, uint64_t& addr2,
       {
         auto pmp = pmpMgr_.accessPmp(pm, pa, size);
         if (not pmp.isWrite())
-          return EC::STORE_ACC_FAULT;
+          if (not exemptedDebugModeDataAcc(pa))
+            return EC::STORE_ACC_FAULT;
       }
 
     if (steeEnabled_)
@@ -14221,16 +14825,16 @@ Hart<URV>::determineStoreException(uint64_t& addr1, uint64_t& addr2,
       }
 
     pma = accessPma(pa);
-    pma = overridePmaWithPbmt(pma, virtMem_.lastEffectivePbmt());
+    pma = overridePmaWithPbmt(pma, lower ? pbmt1 : pbmt2);
     if (not pma.isWrite())
-      return EC::STORE_ACC_FAULT;
+      if (not exemptedDebugModeDataAcc(pa))
+        return EC::STORE_ACC_FAULT;
 
     if (misal)
       {
-        bool ok = pma.isMisalignedOk();
+        bool ok = (amo or isSc) ? false : pma.isMisalignedOk();
         if (amo)
           {
-            ok = false;
             if (auto mag = pma.misalAtomicGranule(); mag)
               {
                 auto mask = ~uint64_t(mag - 1);
@@ -14258,6 +14862,7 @@ Hart<URV>::determineStoreException(uint64_t& addr1, uint64_t& addr2,
           return cause;
         }
     }
+  pbmt1 = pbmt2 = virtMem_.lastEffectivePbmt();
 
   gaddr2 = gaddr1;
   addr2 = addr1;
@@ -14285,7 +14890,7 @@ Hart<URV>::determineStoreException(uint64_t& addr1, uint64_t& addr2,
           return cause;
 
       bool cross = virtMem_.pageNumber(va1) != virtMem_.pageNumber(va2);
-      addr2 = (pa1 + (stSize - 1)) & ~alignMask;
+      addr2 = translate ? (pa1 + (stSize - 1)) & ~alignMask : va2;
 
       if (cross and translate)
         {
@@ -14296,6 +14901,7 @@ Hart<URV>::determineStoreException(uint64_t& addr1, uint64_t& addr2,
               gaddr1 = gaddr2;  // We report faulting GPA in gaddr.
               return cause;
             }
+          pbmt2 = virtMem_.lastEffectivePbmt();
         }
 
       if (inSeqnMisaligned_)
@@ -14310,8 +14916,42 @@ Hart<URV>::determineStoreException(uint64_t& addr1, uint64_t& addr2,
             return cause;
         }
 
+      // Optionally take an address-misaligned exception if the access crosses pages of
+      // different cacheability or if a non-cacheable access crosses a cache line.
+      if (misalOnCacheabilityCross_ and cross and
+          ldStPma1_.isCacheable() != ldStPma2_.isCacheable())
+        {
+          ldStFaultAddr_ = va1;
+          return EC::STORE_ADDR_MISAL;
+        }
+      if (misalOnNcLineCross_ and
+          (ldStPma1_.isCacheable() == false or ldStPma2_.isCacheable() == false) and
+          (cross or cacheLineNum(pa1) != cacheLineNum(pa1 + stSize - 1)))
+        {
+          ldStFaultAddr_ = va1;
+          return EC::STORE_ADDR_MISAL;
+        }
+
       if (not cross)
         addr2 = addr1; // addr2 is different from addr1 only if we cross page boundary
+    }
+
+  // Synchronous injected store fault comes from an implicit access (e.g. page table walk).
+  if (injectException_ != EC::NONE and injectExceptionIsLd_ and elemIx == injectExceptionElemIx_)
+    {
+      ldStFaultAddr_ = va1;
+      if (injectAddr_ != 0 and cacheLineNum(va1) != cacheLineNum(injectAddr_))
+        {
+          bool onLine2 = misal and cacheLineNum(va2) == cacheLineNum(injectAddr_);
+          if (moreFields and not onLine2)
+            return EC::NONE;  // Fault is in a later field of this segment.
+          if (misal)
+            ldStFaultAddr_ = va2;
+          else
+            std::cerr << "Error: hart-id= " << hartId() << " tag=" << execCount_
+                      << " injected exception address does not match instruction data address.\n";
+        }
+      return injectException_;
     }
 
   return EC::NONE;
@@ -14687,6 +15327,7 @@ Hart<uint32_t>::execLd(const DecodedInst* di)
 
   uint32_t base = intRegs_.read(di->op1());
   uint32_t virtAddr = base + di->op2As<int32_t>();
+  zilsdAddrOffset_ = 0;
 
   // Zilsd decomposes into 32-bit sub-accesses. Addresses that are not
   // 4-byte aligned must be reported as misaligned load exceptions.
@@ -14705,7 +15346,10 @@ Hart<uint32_t>::execLd(const DecodedInst* di)
   if (di->op0() != 0)
     intRegs_.write(di->op0(), uint32_t(low));
 
-  if (not load<uint32_t>(di, virtAddr + 4, high))
+  zilsdAddrOffset_ = 4;   // For the Addr. Offset field of mtinst/htinst.
+  bool ok = load<uint32_t>(di, virtAddr + 4, high);
+  zilsdAddrOffset_ = 0;
+  if (not ok)
     return;
 
   if (di->op0() != 0)
@@ -14761,6 +15405,7 @@ Hart<uint32_t>::execSd(const DecodedInst* di)
 
   uint32_t base = intRegs_.read(rs1);
   uint32_t addr = base + di->op2As<int32_t>();
+  zilsdAddrOffset_ = 0;
 
   // Zilsd decomposes into 32-bit sub-accesses. Addresses that are not
   // 4-byte aligned must be reported as misaligned store exceptions.
@@ -14778,7 +15423,9 @@ Hart<uint32_t>::execSd(const DecodedInst* di)
     return;
 
   // If this second sub-operation traps, first-sub-operation effects remain visible.
+  zilsdAddrOffset_ = 4;   // For the Addr. Offset field of mtinst/htinst.
   store<uint32_t>(di, addr + 4, high);
+  zilsdAddrOffset_ = 0;
 }
 
 
@@ -15133,17 +15780,14 @@ Hart<URV>::execWrs_nto(const DecodedInst* di)
       return;
     }
 
-  using PM = PrivilegeMode;
-  auto pm = privilegeMode();
-
-  if (mstatus_.bits_.TW and pm != PM::Machine)
+  if (mstatus_.bits_.TW and not mPriv())
     {
       illegalInst(di);
       return;
     }
 
   // VS/VU mode, VTW=1 and mstatus.TW=0
-  if (virtMode_ and (pm == PM::Supervisor or pm == PM::User) and not mstatus_.bits_.TW and hstatus_.bits_.VTW)
+  if ((vsPriv() or vuPriv()) and not mstatus_.bits_.TW and hstatus_.bits_.VTW)
     {
       virtualInst(di);
       return;
@@ -15234,7 +15878,7 @@ Hart<URV>::execMop_r(const DecodedInst* di)
 
   // Only mop.r.28 encodes shadow stack instructions (sspopchk, ssrdp).
   bool mopR28 = (di->inst() >> 20) == 0xcdc;
-  if (mopR28 and isShadowStackEnabled(privMode_, virtMode_))
+  if (mopR28 and isShadowStackEnabled(privilegeMode(), virtMode()))
     {
       if (di->op0() == 0 and (di->op1() == 1 or di->op1() == 5))
         {
@@ -15265,7 +15909,7 @@ Hart<URV>::execMop_rr(const DecodedInst* di)
 
   // Only mop.rr.7 encodes a shadow stack instruction (sspush).
   bool mopRr7 = (di->inst() >> 25) == 0x67;
-  if (mopRr7 and isShadowStackEnabled(privMode_, virtMode_))
+  if (mopRr7 and isShadowStackEnabled(privilegeMode(), virtMode()))
     {
       // SSPUSH is encoded as mop_rr with rd=x0, rs1=x0, rs2 in {x1,x5}.
       // Use rs2 (op2) as the pushed register source.
@@ -15291,7 +15935,7 @@ Hart<URV>::execCmop(const DecodedInst* di)
       return;
     }
 
-  if (isShadowStackEnabled(privMode_, virtMode_))
+  if (isShadowStackEnabled(privilegeMode(), virtMode()))
     {
       if (di->op0() == 5)
         {
@@ -15344,18 +15988,17 @@ Hart<URV>::applySpmcntrpmf()
 
   auto fields = MhpmeventFields(minstCfg);  // INH bits are in same bit positions as MHPMEVENT
 
-  using PM = PrivilegeMode;
   bool enable = true;   // Mode enable MINSTRET.
 
-  if (privMode_ == PM::Machine)
+  if (mPriv())
     enable = not fields.bits_.MINH;
-  else if (privMode_ == PM::Supervisor and virtMode_)
+  else if (vsPriv())
     enable = not fields.bits_.VSINH;
-  else if (privMode_ == PM::User and virtMode_ )
+  else if (vuPriv())
     enable = not fields.bits_.VUINH;
-  else if (privMode_ == PM::Supervisor and not virtMode_)
+  else if (sPriv())
     enable = not fields.bits_.SINH;
-  else if (privMode_ == PM::User and not virtMode_ )
+  else if (uPriv())
     enable = not fields.bits_.UINH;
 
   minstretControl_ = enable? 0x4 : 0;
@@ -15364,15 +16007,15 @@ Hart<URV>::applySpmcntrpmf()
   fields = MhpmeventFields(mcycleCfg);
   enable = true;  // Mode enable MCYCLE
 
-  if (privMode_ == PM::Machine)
+  if (mPriv())
     enable = not fields.bits_.MINH;
-  else if (privMode_ == PM::Supervisor and virtMode_)
+  else if (vsPriv())
     enable = not fields.bits_.VSINH;
-  else if (privMode_ == PM::User and virtMode_ )
+  else if (vuPriv())
     enable = not fields.bits_.VUINH;
-  else if (privMode_ == PM::Supervisor and not virtMode_)
+  else if (sPriv())
     enable = not fields.bits_.SINH;
-  else if (privMode_ == PM::User and not virtMode_ )
+  else if (uPriv())
     enable = not fields.bits_.UINH;
 
   mcycleControl_ = enable? 1 : 0;
@@ -15435,6 +16078,16 @@ template
 bool
 WdRiscv::Hart<uint64_t>::load<uint64_t>(const DecodedInst*, uint64_t, uint64_t&);
 
+
+template
+bool
+WdRiscv::Hart<uint32_t>::pairStoreTriggerTripped<uint32_t>(const DecodedInst*, uint32_t,
+                                                           uint32_t, uint32_t);
+
+template
+bool
+WdRiscv::Hart<uint64_t>::pairStoreTriggerTripped<uint64_t>(const DecodedInst*, uint64_t,
+                                                           uint64_t, uint64_t);
 
 template
 bool

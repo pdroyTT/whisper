@@ -6,7 +6,7 @@ using namespace WdRiscv;
 template <typename URV>
 bool
 Hart<URV>::ssAccessAllowed(const DecodedInst* di, uint64_t& addr, uint64_t size,
-                           Pma::Attrib attrib)
+                           Pma::Attrib attrib, const URV* storeVal)
 {
   ldStAddr_ = ldStFaultAddr_ = addr;
   ldStPhysAddr1_ = ldStPhysAddr2_ = addr;
@@ -21,11 +21,14 @@ Hart<URV>::ssAccessAllowed(const DecodedInst* di, uint64_t& addr, uint64_t size,
 
 #ifndef FAST_SLOPPY
   uint64_t va = applyPointerMask(addr, true, false);
+  ldStFaultAddr_ = va;  // Reported by a store-data breakpoint.
 
-  // An address trigger has priority over every exception of the access.
+  // Address and store-data triggers have priority over every exception of the access.
   if (hasActiveTrigger())
     {
       ldStAddrTriggerHit(va, size, TriggerTiming::Before, isLoad, isStore);
+      if (storeVal)
+        ldStDataTriggerHit(*storeVal, size, TriggerTiming::Before, false /*isLoad*/);
       if (breakpOrEnterDebugTripped())
         return false;
     }
@@ -120,16 +123,17 @@ Hart<URV>::execSspush(const DecodedInst* di, unsigned regNum)
   uint64_t addr = ssp_ - sizeof(URV);
   assert((addr & (sizeof(URV) - 1)) == 0);
 
-  if (not ssAccessAllowed(di, addr, sizeof(URV), Pma::Attrib::Write))
+  URV data = intRegs_.read(regNum);
+  if (not ssAccessAllowed(di, addr, sizeof(URV), Pma::Attrib::Write, &data))
     return;
 
-  URV data = intRegs_.read(regNum);
 #ifdef FAST_SLOPPY
   fastStore<URV>(di, ldStAddr_, data);
 #else
   writeForStore<URV>(ldStAddr_, ldStPhysAddr1_, ldStPhysAddr2_, data);
 #endif
   ssp_ -= sizeof(URV);
+  csRegs_.recordWrite(CsrNumber::SSP);
 }
 
 
@@ -158,6 +162,7 @@ Hart<URV>::execSspopchk(const DecodedInst* di, unsigned regNum)
       return;
     }
   ssp_ += sizeof(URV);
+  csRegs_.recordWrite(CsrNumber::SSP);
 }
 
 
@@ -181,28 +186,27 @@ Hart<URV>::execSsamoswap_w(const DecodedInst* di)
 
   // Given the privilege and virtual mode, determines if shadow stack instruction
   // ssamoswap is legal to execute.
-  using enum PrivilegeMode;
-  auto mode = privMode_;
 
-  if (mode != Machine and not csRegs_.menvcfgSse())
+  if (not mPriv() and not csRegs_.menvcfgSse())
     { illegalInst(di); return; }
 
   if (not isRvs())
     { illegalInst(di); return; }
 
-  if (mode == User and not virtMode_ and not csRegs_.senvcfgSse())
+  if (uPriv() and not csRegs_.senvcfgSse())
     { illegalInst(di); return; }
 
-  if (mode == Supervisor and virtMode_ and not csRegs_.henvcfgSse())
+  if (vsPriv() and not csRegs_.henvcfgSse())
     { virtualInst(di); return; }
 
-  if (mode == User  and virtMode_ and not csRegs_.senvcfgSse())
+  if (vuPriv() and not csRegs_.senvcfgSse())
     { virtualInst(di); return; }
 
   std::unique_lock lock(memory_.amoMutex_);
 
   uint32_t rd = di->op0(), rs1 = di->op1(), rs2 = di->op2();
   uint64_t addr = intRegs_.read(rs1);
+  URV rs2Val = intRegs_.read(rs2);  // Read before rd is written: rd may be rs2.
 
   if (not ssAccessAllowed(di, addr, sizeof(uint32_t), Pma::Attrib::AmoSwap))
     return;
@@ -212,17 +216,13 @@ Hart<URV>::execSsamoswap_w(const DecodedInst* di)
   fastLoad<uint32_t>(di, ldStAddr_, data);
   // RV64 SSAMOSWAP.W returns sign-extended 32-bit loaded value in rd.
   intRegs_.write(rd, SRV(int32_t(data)));
-
-  URV rs2Val = intRegs_.read(rs2);
   fastStore<uint32_t>(di, ldStAddr_, uint32_t(rs2Val));
 #else
   if (not readForLoad<uint32_t>(di, ldStAddr_, ldStPhysAddr1_, ldStPhysAddr2_, data, 0, 0))
     return;
   // RV64 SSAMOSWAP.W returns sign-extended 32-bit loaded value in rd.
-  intRegs_.write(rd, SRV(int32_t(data)));
-
-  URV rs2Val = intRegs_.read(rs2);
-  writeForStore<uint32_t>(ldStAddr_, ldStPhysAddr1_, ldStPhysAddr2_, uint32_t(rs2Val));
+  if (writeForStore<uint32_t>(ldStAddr_, ldStPhysAddr1_, ldStPhysAddr2_, uint32_t(rs2Val)))
+    intRegs_.write(rd, SRV(int32_t(data)));
 #endif
 }
 
@@ -239,28 +239,27 @@ Hart<URV>::execSsamoswap_d(const DecodedInst* di)
 
   // Given the privilege and virtual mode, determines if shadow stack instruction
   // ssamoswap is legal to execute.
-  using enum PrivilegeMode;
-  auto mode = privMode_;
 
-  if (mode != Machine and not csRegs_.menvcfgSse())
+  if (not mPriv() and not csRegs_.menvcfgSse())
     { illegalInst(di); return; }
 
   if (not isRvs())
     { illegalInst(di); return; }
 
-  if (mode == User and not virtMode_ and not csRegs_.senvcfgSse())
+  if (uPriv() and not csRegs_.senvcfgSse())
     { illegalInst(di); return; }
 
-  if (mode == Supervisor and virtMode_ and not csRegs_.henvcfgSse())
+  if (vsPriv() and not csRegs_.henvcfgSse())
     { virtualInst(di); return; }
 
-  if (mode == User  and virtMode_ and not csRegs_.senvcfgSse())
+  if (vuPriv() and not csRegs_.senvcfgSse())
     { virtualInst(di); return; }
 
   std::unique_lock lock(memory_.amoMutex_);
 
   uint32_t rd = di->op0(), rs1 = di->op1(), rs2 = di->op2();
   uint64_t addr = intRegs_.read(rs1);
+  URV rs2Val = intRegs_.read(rs2);  // Read before rd is written: rd may be rs2.
 
   if (not ssAccessAllowed(di, addr, sizeof(uint64_t), Pma::Attrib::AmoSwap))
     return;
@@ -269,16 +268,12 @@ Hart<URV>::execSsamoswap_d(const DecodedInst* di)
 #ifdef FAST_SLOPPY
   fastLoad<uint64_t>(di, ldStAddr_, data);
   intRegs_.write(rd, data);
-
-  URV rs2Val = intRegs_.read(rs2);
   fastStore<uint64_t>(di, ldStAddr_, rs2Val);
 #else
   if (not readForLoad<uint64_t>(di, ldStAddr_, ldStPhysAddr1_, ldStPhysAddr2_, data, 0, 0))
     return;
-  intRegs_.write(rd, data);
-
-  URV rs2Val = intRegs_.read(rs2);
-  writeForStore<uint64_t>(ldStAddr_, ldStPhysAddr1_, ldStPhysAddr2_, rs2Val);
+  if (writeForStore<uint64_t>(ldStAddr_, ldStPhysAddr1_, ldStPhysAddr2_, rs2Val))
+    intRegs_.write(rd, data);
 #endif
 }
 

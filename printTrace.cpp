@@ -365,14 +365,15 @@ Hart<URV>::printDecodedInstTrace(const DecodedInst& di, uint64_t tag, std::strin
           int num_nibbles = vecInfo.elemSize_*2;
 	  std::ostringstream oss;
 	  auto& elems = vecInfo.elems_;
+          bool isLoad = vecInfo.isLoad_, isStore = not vecInfo.isLoad_;
           const auto* sep = "";
 	  for (uint64_t i = 0; i < elems.size(); ++i)
 	    {
 	      auto& einfo = elems.at(i);
               // Don't log skipped elements unless requested by used.
               if ( einfo.skip_ and
-                   ((vecInfo.isLoad_ and not logMaskedVecLoad_) or
-                    (not vecInfo.isLoad_ and not logMaskedVecStore_)) )
+                   ((isLoad and not logMaskedVecLoad_) or
+                    (isStore and not logMaskedVecStore_)) )
                     continue;
               oss << sep;
               sep = ";";
@@ -801,7 +802,9 @@ Hart<URV>::printInstCsvTrace(const DecodedInst& di, FILE* out)
   lastCsr(csrns);
   for (auto csrn : csrns)
     {
-      URV val = peekCsr(csrn);
+      URV val = 0;
+      if (not peekCsr(csrn, val, false))  // csrn is the register written: no S/VS remap.
+        continue;
       if (regCount) buffer.printChar(';');
       buffer.printChar('c').print(std::to_string(unsigned(csrn))).printChar('=').print(val);
       regCount++;
@@ -892,10 +895,30 @@ Hart<URV>::printInstCsvTrace(const DecodedInst& di, FILE* out)
   if (not vecInfo.empty())
     {
       auto& elems = vecInfo.elems_;
-      for (uint64_t i = 0; i < elems.size(); ++i)
+      bool isLoad = vecInfo.isLoad_, isStore = not vecInfo.isLoad_;
+      uint64_t count = 0; // Count of printed elements.
+      for (uint64_t ix = 0; ix < elems.size(); ++ix)
         {
-	  auto& einfo = elems.at(i);
-          if (i > 0)
+	  auto& einfo = elems.at(ix);
+          // Unless requested by user, don't log the addresses of skipped elements: a
+          // masked-off element prints as "m" (a store's as "m=0", so that every store
+          // element has a value) that keeps the place of the elements after it, and a
+          // tail element is not printed.
+          if (einfo.skip_ and
+              ((isLoad and not logMaskedVecLoad_) or
+               (isStore and not logMaskedVecStore_)) )
+            {
+              if (einfo.ix_ >= vecInfo.elemCount_)
+                continue;
+              if (count > 0)
+                buffer.printChar(';');
+              buffer.printChar('m');
+              if (isStore)
+                buffer.printChar('=').print(einfo.data_);
+              ++count;
+              continue;
+            }
+          if (count > 0)
             buffer.printChar(';');
           buffer.print(einfo.va_);
           if (einfo.pa_ != einfo.va_ and not hasTrap)
@@ -904,6 +927,7 @@ Hart<URV>::printInstCsvTrace(const DecodedInst& di, FILE* out)
             buffer.printChar('m');
           if (not vecInfo.isLoad_)
             buffer.printChar('=').print(einfo.data_);
+          ++count;
         }
     }
   if (di.instId() == InstId::cbo_zero and ldStWrite_)
@@ -1081,7 +1105,7 @@ Hart<URV>::logStop(const CoreException& ce, uint64_t counter, FILE* traceFile)
 
   if (ce.type() == CoreException::Stop)
     {
-      isRetired = true;
+      isRetired = not criticalErrorStep_;
       success = (ce.value() >> 1) == 0;
       setTargetProgramFinished(true);
     }
@@ -1091,10 +1115,14 @@ Hart<URV>::logStop(const CoreException& ce, uint64_t counter, FILE* traceFile)
       success = ce.value() == 0;
       setTargetProgramFinished(true);
     }
-  else if (ce.type() == CoreException::Snapshot or
-           ce.type() == CoreException::RoiEntry)
+  else if (ce.type() == CoreException::Snapshot)
     {
       isRetired = true;
+      success = true;
+    }
+  else if (ce.type() == CoreException::RoiEntry)
+    {
+      // Thrown after the instruction retired and was traced: do not retire it again.
       success = true;
     }
   else if (ce.type() == CoreException::SnapshotAndStop)
@@ -1106,11 +1134,27 @@ Hart<URV>::logStop(const CoreException& ce, uint64_t counter, FILE* traceFile)
 
   if (isRetired)
     {
+      // The instruction threw from execute, before the run loop counted it: count it in
+      // mcycle, minstret, the retired count and (in the ROI) the trace count as the run
+      // loop counts a retired instruction.
+      if (mcycleEnabled())
+        {
+          ++cycleCount_;
+          advanceCtrCycleCounter();
+        }
+
       if (minstretEnabled())
         minstret_++;
 
       retireCount_++;
 
+      if (traceOn_)
+        traceCount_++;
+    }
+
+  // The instruction whose trap entered the critical-error state is traced, not retired.
+  if (isRetired or (criticalErrorStep_ and lastInstructionTrapped()))
+    {
       uint32_t inst = 0;
       uint64_t pa = 0;
       readInst(currPc_, pa, inst);

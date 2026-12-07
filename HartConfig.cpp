@@ -496,10 +496,12 @@ applyCsrConfig(Hart<URV>& hart, const nlohmann::json& config, bool verbose)
   if (not config.contains("csr"))
     return true;  // Nothing to apply
 
+  using std::cerr;
+
   const auto& csrs = config.at("csr");
   if (not csrs.is_object())
     {
-      std::cerr << "Error: Invalid csr entry in config file (expecting an object)\n";
+      cerr << "Error: Invalid csr entry in config file (expecting an object)\n";
       return false;
     }
 
@@ -520,15 +522,15 @@ applyCsrConfig(Hart<URV>& hart, const nlohmann::json& config, bool verbose)
       if (not getJsonUnsignedVec(util::join("", "csr.", tag, ".range"), conf.at(tag), range)
 	  or range.size() != 2 or range.at(0) > range.at(1))
 	{
-	  std::cerr << "Error: Invalid range in CSR '" << csrName << "': " << conf.at(tag) << '\n';
+	  cerr << "Error: Invalid range in CSR '" << csrName << "': " << conf.at(tag) << '\n';
 	  errors++;
 	  continue;
 	}
 
       if (range.at(1) - range.at(0) > 256)
 	{
-	  std::cerr << "Error: Invalid range in CSR '" << csrName << "': " << conf.at(tag)
-		    << ": Range size greater than 256\n";
+	  cerr << "Error: Invalid range in CSR '" << csrName << "': " << conf.at(tag)
+               << ": Range size greater than 256\n";
 	  errors++;
 	  continue;
 	}
@@ -542,6 +544,65 @@ applyCsrConfig(Hart<URV>& hart, const nlohmann::json& config, bool verbose)
 	      break;
 	    }
 	}
+    }
+
+  // Map custom CSRs to their virtual counterparts (similar to SEPC being mapped to VSEPC
+  // when V is 1). Done after all CSRs are defined since a counterpart may appear later
+  // in the config file.
+  for (auto it = csrs.begin(); it != csrs.end(); ++it)
+    {
+      const auto& conf = it.value();
+      std::string_view tag = "virtual_counterpart";
+      if (not conf.contains(tag))
+        continue;
+
+      std::string name = it.key();
+      if (conf.contains("range"))
+        {
+          cerr << "Error: Config tag " << tag << " not supported with range in CSR "
+               << name << '\n';
+          errors++;
+          continue;
+        }
+
+      if (not conf.at(tag).is_string())
+        {
+          cerr << "Error: Config value of csr." << name << '.' << tag
+               << " must be a CSR name\n";
+          errors++;
+          continue;
+        }
+      std::string targetName = conf.at(tag).get<std::string>();
+
+      auto base = hart.findCsr(name);
+      auto target = hart.findCsr(targetName);
+      if (not base or not target)
+        {
+          cerr << "Error: Config csr." << name << '.' << tag << ": No such CSR: "
+               << (base ? targetName : name) << '\n';
+          errors++;
+          continue;
+        }
+
+      if (not hart.csRegs().isCustomCsr(base->getNumber()) or
+          not hart.csRegs().isCustomCsr(target->getNumber()))
+        {
+          cerr << "Error: Config csr." << name << '.' << tag << ": Both " << name
+               << " and " << targetName << " must be custom CSRs\n";
+          errors++;
+          continue;
+        }
+
+      if (base == target or base->isHypervisor() or not target->isHypervisor())
+        {
+          cerr << "Error: Config csr." << name << '.' << tag << ": " << targetName
+               << " must be a different CSR marked is_h_extension and " << name
+               << " must not be marked is_h_extension\n";
+          errors++;
+          continue;
+        }
+
+      base->setVirtualCounterpart(target->getNumber());
     }
 
   return errors == 0;
@@ -1472,6 +1533,58 @@ applyVectorConfig(Hart<URV>& hart, const nlohmann::json& config)
         }
     }
 
+  tag = "fp_usum_no_active_elements_passthrough";
+  if (vconf.contains(tag))
+    {
+      const auto& items = vconf.at(tag);
+      for (const auto& item : items)
+	{
+          if (not item.is_string())
+            {
+              std::cerr << "Error: Invalid value in config file item " << tag
+		   << " -- expecting string\n";
+              errors++;
+	      continue;
+            }
+
+          std::string_view sew = item.get<std::string_view>();
+          ElementWidth ew = ElementWidth::Byte;
+          if (not VecRegs::to_sew(sew, ew))
+            {
+              std::cerr << "Error: can't convert to valid SEW: " << tag << '\n';
+              errors++;
+              continue;
+            }
+          hart.configVectorFpUnorderedSumNoActivePassthrough(ew, true);
+        }
+    }
+
+  tag = "fp_usum_256b_chunk_64b_fold";
+  if (vconf.contains(tag))
+    {
+      const auto& items = vconf.at(tag);
+      for (const auto& item : items)
+	{
+          if (not item.is_string())
+            {
+              std::cerr << "Error: Invalid value in config file item " << tag
+		   << " -- expecting string\n";
+              errors++;
+	      continue;
+            }
+
+          std::string_view sew = item.get<std::string_view>();
+          ElementWidth ew = ElementWidth::Byte;
+          if (not VecRegs::to_sew(sew, ew))
+            {
+              std::cerr << "Error: can't convert to valid SEW: " << tag << '\n';
+              errors++;
+              continue;
+            }
+          hart.configVectorFpUnorderedSum256bChunk64bFold(ew, true);
+        }
+    }
+
   tag = "dot_product_partition";
   if (vconf.contains(tag))
     {
@@ -1577,6 +1690,44 @@ applyVectorConfig(Hart<URV>& hart, const nlohmann::json& config)
         errors++;
       else
         hart.enableClearMtvalOnEgs(flag);
+    }
+
+  return errors == 0;
+}
+
+
+template <typename URV>
+static
+bool
+applyMatrixConfig(Hart<URV>& hart, const nlohmann::json& config)
+{
+  using std::cerr;
+
+  if (not config.contains("matrix"))
+    return true;  // Nothing to apply
+
+  unsigned errors = 0;
+  const auto& mconf = config.at("matrix");
+
+  std::string_view tag = "tile_elements";
+  if (mconf.contains(tag))
+    {
+      unsigned te = 0;
+      if (not getJsonUnsigned(util::join("", "matrix.", tag), mconf.at(tag), te))
+        errors++;
+      else
+        {
+          // TE must be a power of 2, at least 4, and at most VLEN/4.
+          unsigned vlen = hart.vecRegs().bytesPerRegister() * 8;
+          if (te < 4 or not std::has_single_bit(te) or te > vlen / 4)
+            {
+              cerr << "Error: Config file matrix.tile_elements (" << te << ") must be a "
+                   << "power of 2 between 4 and VLEN/4 (" << vlen / 4 << ")\n";
+              errors++;
+            }
+          else
+            hart.configMatrix(te);
+        }
     }
 
   return errors == 0;
@@ -2754,6 +2905,7 @@ HartConfig::applyConfig(Hart<URV>& hart, bool userMode, bool verbose,
         hart.enableTrapNonZeroVstart(flag);
     }
   applyVectorConfig(hart, *config_) or errors++;
+  applyMatrixConfig(hart, *config_) or errors++;  // Must follow vector config (VLEN).
 
   applySteeConfig(hart, *config_) or errors++;
 
@@ -2827,6 +2979,20 @@ HartConfig::applyConfig(Hart<URV>& hart, bool userMode, bool verbose,
     {
       getJsonBoolean(tag, config_ ->at(tag), flag) or errors++;
       hart.misalignedExceptionHasPriority(flag);
+    }
+
+  tag = "misal_on_cacheability_cross";
+  if (config_ -> contains(tag))
+    {
+      getJsonBoolean(tag, config_ ->at(tag), flag) or errors++;
+      hart.misalOnCacheabilityCross(flag);
+    }
+
+  tag = "misal_on_nc_line_cross";
+  if (config_ -> contains(tag))
+    {
+      getJsonBoolean(tag, config_ ->at(tag), flag) or errors++;
+      hart.misalOnNcLineCross(flag);
     }
 
   tag = "in_sequence_misaligned";
@@ -3035,11 +3201,64 @@ HartConfig::applyConfig(Hart<URV>& hart, bool userMode, bool verbose,
   tag = "debug_park_loop";
   if (config_ -> contains(tag))
     {
-      URV dep = 0;
-      if (not getJsonUnsigned(tag, config_ -> at(tag), dep))
+      URV dpl = 0;
+      if (not getJsonUnsigned(tag, config_ -> at(tag), dpl))
         errors++;
       else
-        hart.setDebugParkLoop(dep);
+        {
+          if (dpl != ~URV(0) and (dpl % 4) != 0)
+            {
+              cerr << "Error: Invalid debug park loop value (" << config_ -> at(tag)
+                   << ") -- must be a multiple of 4\n";
+              errors++;
+            }
+          else
+            hart.setDebugParkLoop(dpl);
+        }
+    }
+
+  tag = "debug_park_loop_bytes";
+  if (config_ -> contains(tag))
+    {
+      URV dplb = 0;
+      if (not getJsonUnsigned(tag, config_ -> at(tag), dplb))
+        errors++;
+      else
+        {
+          if ((dplb % 4) != 0 or dplb > 64)
+            {
+              cerr << "Error: Invalid debug_park_loop_bytes value (" << config_ -> at(tag)
+                   << ") -- must be a multiple of 4 between 0 and 64 inclusive\n";
+              errors++;
+            }
+          else
+            hart.setDebugParkLoopBytes(dplb);
+        }
+    }
+
+  tag = "debug_module_address_range";
+  if (config_ -> contains(tag))
+    {
+      auto dmar = config_ -> at(tag);
+      if (not dmar.is_array())
+        {
+          cerr << "Error: Expecting an array value for config tag '" << tag << "'\n";
+          errors++;
+        }
+      else if (dmar.size() != 2)
+        {
+          cerr << "Error: Expecting an array size of 2 for config tag '" << tag << "'\n";
+          errors++;
+        }
+      else
+        {
+          uint64_t start = 0, end = 0;
+          if (getJsonUnsigned("debug_module_address_range[0]", dmar.at(0), start) and
+              getJsonUnsigned("debug_module_address_range[1]", dmar.at(1), end))
+            {
+              hart.setDebugModuleAddrRange(start, end);
+            }
+        }
     }
 
   tag = "debug_trap_address";
@@ -3460,6 +3679,30 @@ HartConfig::applyClintConfig(System<URV>& system, Hart<URV>& hart) const
 
 template<typename URV>
 bool
+HartConfig::applyInterruptGeneratorConfig(Hart<URV>& hart) const
+{
+  std::string_view tag = "simple_interrupt_generator";
+  if (not config_ -> contains(tag))
+    return true;
+
+  uint64_t addr = 0;
+  if (not getJsonUnsigned(tag, config_ ->at(tag), addr))
+    return false;
+
+  if ((addr & 3) != 0)
+    {
+      std::cerr << "Error: Config file simple_interrupt_generator address (0x" << std::hex
+		<< addr << std::dec << ") is not a multiple of 4\n";
+      return false;
+    }
+
+  hart.configInterruptGenerator(addr);
+  return true;
+}
+
+
+template<typename URV>
+bool
 HartConfig::applyAclintConfig(System<URV>& system, Hart<URV>& hart) const
 {
   std::string_view tag = "aclint";
@@ -3786,6 +4029,9 @@ HartConfig::configHarts(System<URV>& system, bool userMode, bool verbose,
 
       if (not applyAclintConfig(system, hart))
 	return false;
+
+      if (not applyInterruptGeneratorConfig(hart))
+        return false;
     }
 
   unsigned mbLineSize = 64;
@@ -3823,8 +4069,17 @@ HartConfig::configHarts(System<URV>& system, bool userMode, bool verbose,
   tag = "enable_tso";
   bool enableTso = false;
   if (config_ -> contains(tag))
-    if (not getJsonBoolean(tag, config_ -> at(tag), enableTso))
-      return false;
+    {
+      std::cerr << "Warning: Config file tag \"enable_tso\" is deprecated: "
+                << "Add extension string \"ztso\" the \"isa\" tag instead.\n";
+      if (not getJsonBoolean(tag, config_ -> at(tag), enableTso))
+        return false;
+    }
+
+  // The Ztso extension selects the total-store-order memory model.
+  for (unsigned i = 0; i < system.hartCount(); ++i)
+    if (system.ithHart(i)->isRvztso())
+      enableTso = true;
   system.enableTso(enableTso);
 
   tag = "warn_on_mcm_ppo_fail";
@@ -4185,6 +4440,9 @@ bool
 HartConfig::finalizeCsrConfig(System<URV>& system) const
 {
   if (system.hartCount() == 0)
+    return false;
+
+  if (not system.ithHart(0)->checkPmpCsrs())
     return false;
 
   // Define callback to react to write/poke to mcountinhibit CSR.

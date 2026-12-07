@@ -141,6 +141,17 @@ namespace WdRiscv
     Zvl256b,
     Zvl512b,
     Zvl1024b,
+    Zvtbase,
+    Zvt8e,
+    Zvt16e,
+    Zvt64e,
+    Zvti8i32mm,
+    Zvtofp8fmm,
+    Zvtfp16fmm,
+    Zvtbf16fmm,
+    Zvtfmm,
+    Zvtdmm,
+    Ztso,
     None
   };
 
