@@ -3,10 +3,17 @@
 # The image is the upstream qemu_riscv64 board with a 2 MiB SRAM overlay.
 # It is not the SMC Zephyr port: that port needs CLINT, PLIC, UART and the
 # SMC register map, which this cluster does not implement.
+#
+# Run this file. Do not source it: a failing check calls exit, which closes
+# the interactive shell that sourced the script.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  echo "error: run ${BASH_SOURCE[0]}, do not source it" >&2
+  return 1
+fi
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ZEPHYR_BASE="${ZEPHYR_BASE:-/tmp/zephyr}"
+ZEPHYR_BASE="${ZEPHYR_BASE:-/localdev/pdroy/zephyr-4.3.0}"
 VENV="${ZEPHYR_VENV:-/tmp/zephyr-venv}"
 TOOLS="${ZEPHYR_TOOLS:-/tmp/tools/bin}"
 CROSS="${CROSS_COMPILE:-/home/pdroy/.local/bin/riscv64-unknown-elf-}"
