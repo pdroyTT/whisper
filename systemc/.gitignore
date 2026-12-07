@@ -1,0 +1,7 @@
+# Executables built by systemc/Makefile (make test, make example, make zephyr-test).
+# Object files are already ignored by the root .gitignore.
+example/platform
+test/cluster_tb
+test/prod_tb
+test/latency_tb
+test/zephyr_tb
