@@ -50,9 +50,10 @@ jobs:
           cmake --install /tmp/systemc-build
 
           git clone --depth 1 --branch v1.0.2 https://github.com/accellera-official/cci.git /tmp/cci-src
-          cmake -S /tmp/cci-src -B /tmp/cci-build \
+          SYSTEMC_HOME=/opt/systemc-3.0.2 cmake -S /tmp/cci-src -B /tmp/cci-build \
             -DCMAKE_CXX_STANDARD=17 \
             -DCMAKE_BUILD_TYPE=Release \
+            -DSYSTEMC_HOME=/opt/systemc-3.0.2 \
             -DCMAKE_PREFIX_PATH=/opt/systemc-3.0.2 \
             -DCMAKE_INSTALL_PREFIX=/opt/systemc-cci-1.0.2 \
             -DCCI_BUILD_TESTS=OFF \
