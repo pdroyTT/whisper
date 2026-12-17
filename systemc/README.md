@@ -23,19 +23,19 @@ Commands are relative to the Whisper repository, the directory that contains `GN
 Set them in the shell:
 
 ```bash
-export SYS_HOME=/home/pdroy/local/systemc-3.0.2
-export CCI_HOME=/home/pdroy/local/systemc-cci-1.0.2
-export BOOST_ROOT=/localdev/pdroy/Boost-install/opt/boost-1.84.0
+export SYS_HOME=/path/to/systemc-3.0.2
+export CCI_HOME=/path/to/systemc-cci-1.0.2
+export BOOST_ROOT=/path/to/boost-1.84.0
 ```
 
-These are the install locations on this machine. Any directory you can write to works for a new install.
+Any directory you can write to works for a new install.
 
 Inside `systemc/`, also pass `SYS_HOME` and `CCI_HOME` on every `make` command. That makefile has its own values for those two names, so an `export` alone is ignored. `BOOST_ROOT` can come from the `export` or from the `make` command.
 
-On this machine the default `g++` is GCC 8.5, which rejects `-std=c++20`. Pass GCC 13 on every `make` command as well:
+If your default `g++` is older than GCC 13, either enable GCC 13 in your shell (see Step 1) or pass `CXX=/path/to/g++-13` on every `make` command:
 
 ```bash
-make zephyr-test CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++ SYS_HOME=$SYS_HOME CCI_HOME=$CCI_HOME BOOST_ROOT=$BOOST_ROOT
+make test CXX=/path/to/g++-13 SYS_HOME=$SYS_HOME CCI_HOME=$CCI_HOME BOOST_ROOT=$BOOST_ROOT
 ```
 
 ## What you need
@@ -256,16 +256,16 @@ The image is upstream Zephyr `hello_world` for `qemu_riscv64`, with a 2 MiB RAM 
 Set those four variables, then build and run from the repository root:
 
 ```bash
-export ZEPHYR_BASE=/localdev/pdroy/zephyr-4.3.0
-export ZEPHYR_VENV=/tmp/zephyr-venv
-export ZEPHYR_TOOLS=/tmp/tools/bin
-export CROSS_COMPILE=/home/pdroy/.local/bin/riscv64-unknown-elf-
+export ZEPHYR_BASE=/path/to/zephyr-4.3.0
+export ZEPHYR_VENV=/path/to/zephyr-venv
+export ZEPHYR_TOOLS=/path/to/tools/bin
+export CROSS_COMPILE=/path/to/riscv64-unknown-elf-
 systemc/zephyr/build_hello.sh
 cd systemc
 make zephyr-test SYS_HOME=$SYS_HOME CCI_HOME=$CCI_HOME BOOST_ROOT=$BOOST_ROOT
 ```
 
-The paths in that block are specific to the machine this was set up on. `systemc/zephyr/build_hello.sh` also has these four paths as its built-in defaults (`ZEPHYR_BASE`, `ZEPHYR_VENV`, `ZEPHYR_TOOLS`, `CROSS_COMPILE`). On your machine, either change those defaults in `build_hello.sh` to your own installation paths, or set the four variables to your paths before you run it.
+Set those four variables to your installation paths before running `systemc/zephyr/build_hello.sh` (or update the defaults at the top of `build_hello.sh`).
 
 The test boots the same ELF twice, for one simulated second each time.
 
@@ -618,10 +618,10 @@ After either change, run `make test` from `systemc/` and confirm both pass lines
 
 The bus in that file is one example of an interconnect. A platform that already has a decoder binds `data` and `ifetch` to the RAM target and `mmio` to the peripheral.
 
-Run it from `systemc/`, after Part 1 step 2 has produced `build-Linux/librvcore.a`. This is the same as Part 1, step 5. On this machine the default `g++` is GCC 8.5, so use GCC 13 (Part 1, step 1) or pass it as `CXX`:
+Run it from `systemc/`, after Part 1 step 2 has produced `build-Linux/librvcore.a`. This is the same as Part 1, step 5. Use GCC 13 (Part 1, step 1) or pass it as `CXX`:
 
 ```bash
-make example CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++ SYS_HOME=$SYS_HOME CCI_HOME=$CCI_HOME BOOST_ROOT=$BOOST_ROOT
+make example SYS_HOME=$SYS_HOME CCI_HOME=$CCI_HOME BOOST_ROOT=$BOOST_ROOT
 ```
 
 That builds `example/platform` and runs it. To run the built program again without compiling:
