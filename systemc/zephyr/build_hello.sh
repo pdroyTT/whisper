@@ -13,19 +13,46 @@ fi
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ZEPHYR_BASE="${ZEPHYR_BASE:-/localdev/pdroy/zephyr-4.3.0}"
-VENV="${ZEPHYR_VENV:-/tmp/zephyr-venv}"
-TOOLS="${ZEPHYR_TOOLS:-/tmp/tools/bin}"
-CROSS="${CROSS_COMPILE:-/home/pdroy/.local/bin/riscv64-unknown-elf-}"
 
-[[ -d "$ZEPHYR_BASE/samples/hello_world" ]] || {
-  echo "error: ZEPHYR_BASE ($ZEPHYR_BASE) does not contain samples/hello_world" >&2
+# Auto-detect paths from environment or PATH when not explicitly set.
+VENV="${ZEPHYR_VENV:-${VIRTUAL_ENV:-}}"
+if [[ -z "$VENV" ]] && command -v west >/dev/null 2>&1; then
+  VENV="$(cd "$(dirname "$(command -v west)")/.." && pwd)"
+fi
+
+TOOLS="${ZEPHYR_TOOLS:-}"
+if [[ -z "$TOOLS" ]] && command -v dtc >/dev/null 2>&1; then
+  TOOLS="$(dirname "$(command -v dtc)")"
+fi
+
+CROSS="${CROSS_COMPILE:-}"
+if [[ -z "$CROSS" ]] && command -v riscv64-unknown-elf-gcc >/dev/null 2>&1; then
+  CROSS="$(command -v riscv64-unknown-elf-gcc)"
+  CROSS="${CROSS%gcc}"
+fi
+
+ZEPHYR_BASE="${ZEPHYR_BASE:-}"
+if [[ -z "$ZEPHYR_BASE" ]] && command -v west >/dev/null 2>&1; then
+  TOPDIR="$(west topdir 2>/dev/null || true)"
+  if [[ -n "$TOPDIR" && -d "$TOPDIR/zephyr" ]]; then
+    ZEPHYR_BASE="$TOPDIR/zephyr"
+  fi
+fi
+
+[[ -n "$ZEPHYR_BASE" && -d "$ZEPHYR_BASE/samples/hello_world" ]] || {
+  echo "error: ZEPHYR_BASE (${ZEPHYR_BASE:-unset}) does not contain samples/hello_world; export ZEPHYR_BASE=/path/to/zephyr" >&2
   exit 1
 }
-[[ -x "${CROSS}gcc" ]] || { echo "error: ${CROSS}gcc not found" >&2; exit 1; }
-[[ -x "$VENV/bin/python" ]] || { echo "error: venv $VENV is missing" >&2; exit 1; }
-[[ -x "$TOOLS/dtc" && -x "$TOOLS/gperf" ]] || {
-  echo "error: dtc and gperf must be on $TOOLS" >&2
+[[ -n "$CROSS" && -x "${CROSS}gcc" ]] || {
+  echo "error: ${CROSS:-riscv64-unknown-elf-}gcc not found; export CROSS_COMPILE=/path/to/riscv64-unknown-elf- or add it to PATH" >&2
+  exit 1
+}
+[[ -n "$VENV" && -x "$VENV/bin/python" ]] || {
+  echo "error: Zephyr Python venv (${VENV:-unset}) is missing; export ZEPHYR_VENV=/path/to/zephyr-venv or activate it" >&2
+  exit 1
+}
+[[ -n "$TOOLS" && -x "$TOOLS/dtc" && -x "$TOOLS/gperf" ]] || {
+  echo "error: dtc and gperf not found in ${TOOLS:-PATH}; export ZEPHYR_TOOLS=/path/to/tools/bin or add them to PATH" >&2
   exit 1
 }
 
@@ -34,7 +61,7 @@ export ZEPHYR_BASE
 export ZEPHYR_TOOLCHAIN_VARIANT=cross-compile
 export CROSS_COMPILE="$CROSS"
 
-if [[ ! -d "$ZEPHYR_BASE/.west" && ! -d /tmp/.west ]]; then
+if [[ ! -d "$ZEPHYR_BASE/.west" ]]; then
   (cd "$ZEPHYR_BASE" && west init -l .)
 fi
 

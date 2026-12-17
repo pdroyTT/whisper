@@ -2,24 +2,44 @@
 # SystemC 3.0.2 and CCI 1.0.2 are built as C++17. The wrapper is C++20
 # (Whisper's headers require it) and sets SC_CPLUSPLUS to the library's
 # standard so the SystemC 3 ABI tag matches.
-# `:=` so a stale SYS_HOME or CCI_HOME in the environment does not win.
-# Override on the make command line: make SYS_HOME=... CCI_HOME=...
+#
+# Paths are read from the environment (SYS_HOME or SYSTEMC_HOME, CCI_HOME,
+# BOOST_ROOT) or overridden on the make command line:
+#   make SYS_HOME=/path/to/systemc CCI_HOME=/path/to/cci BOOST_ROOT=/path/to/boost
 
 ROOT       := $(abspath ..)
 BUILD      := $(ROOT)/build-Linux
-SYS_HOME   := /home/pdroy/local/systemc-3.0.2
-CCI_HOME   := /home/pdroy/local/systemc-cci-1.0.2
-BOOST_ROOT ?= /tmp/boost-1.84.0
+
+SYS_HOME   ?= $(SYSTEMC_HOME)
+CCI_HOME   ?=
+BOOST_ROOT ?= $(firstword $(wildcard $(patsubst %/include/boost,%,$(wildcard /usr/include/boost /usr/local/include/boost))))
+
+ifneq ($(MAKECMDGOALS),clean)
+  ifeq ($(strip $(SYS_HOME)),)
+    $(error SYS_HOME (or SYSTEMC_HOME) is not set. Export SYS_HOME=/path/to/systemc-3.0.2 or pass SYS_HOME=... on the make command line)
+  endif
+  ifeq ($(strip $(CCI_HOME)),)
+    $(error CCI_HOME is not set. Export CCI_HOME=/path/to/systemc-cci-1.0.2 or pass CCI_HOME=... on the make command line)
+  endif
+  ifeq ($(strip $(BOOST_ROOT)),)
+    $(error BOOST_ROOT is not set and Boost headers were not found in /usr or /usr/local. Export BOOST_ROOT=/path/to/boost)
+  endif
+endif
+
+SYS_LIBDIR   := $(firstword $(wildcard $(SYS_HOME)/lib64 $(SYS_HOME)/lib $(SYS_HOME)/lib-linux64) $(SYS_HOME)/lib64)
+CCI_LIBDIR   := $(firstword $(wildcard $(CCI_HOME)/lib64 $(CCI_HOME)/lib $(CCI_HOME)/lib-linux64) $(CCI_HOME)/lib64)
+BOOST_LIBDIR := $(firstword $(wildcard $(BOOST_ROOT)/lib $(BOOST_ROOT)/lib64) $(BOOST_ROOT)/lib)
+
 CXX        ?= g++
 CXXFLAGS   := -std=c++20 -DSC_CPLUSPLUS=201703L -O1 -fPIC -Wall -Wextra -Wno-unused-parameter
 CXXFLAGS   += -I$(ROOT) -I$(CURDIR) -I$(SYS_HOME)/include -I$(CCI_HOME)/include \
               -isystem $(BOOST_ROOT)/include
 # RPATH (not RUNPATH) so these libraries win over an older CCI or SystemC
 # that happens to be on LD_LIBRARY_PATH.
-LDFLAGS    := -L$(SYS_HOME)/lib64 -L$(CCI_HOME)/lib64 -L$(BOOST_ROOT)/lib \
+LDFLAGS    := -L$(SYS_LIBDIR) -L$(CCI_LIBDIR) -L$(BOOST_LIBDIR) \
               -Wl,--disable-new-dtags \
-              -Wl,-rpath,$(SYS_HOME)/lib64 -Wl,-rpath,$(CCI_HOME)/lib64 \
-              -Wl,-rpath,$(BOOST_ROOT)/lib
+              -Wl,-rpath,$(SYS_LIBDIR) -Wl,-rpath,$(CCI_LIBDIR) \
+              -Wl,-rpath,$(BOOST_LIBDIR)
 LIBS       := $(BUILD)/librvcore.a \
               $(ROOT)/virtual_memory/libvirtual_memory.a \
               $(ROOT)/pci/libpci.a \
