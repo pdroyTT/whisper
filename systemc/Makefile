@@ -32,14 +32,18 @@ BOOST_LIBDIR := $(firstword $(wildcard $(BOOST_ROOT)/lib $(BOOST_ROOT)/lib64) $(
 
 CXX        ?= g++
 CXXFLAGS   := -std=c++20 -DSC_CPLUSPLUS=201703L -O1 -fPIC -Wall -Wextra -Wno-unused-parameter
-CXXFLAGS   += -I$(ROOT) -I$(CURDIR) -I$(SYS_HOME)/include -I$(CCI_HOME)/include \
-              -isystem $(BOOST_ROOT)/include
+CXXFLAGS   += -I$(ROOT) -I$(CURDIR) -I$(SYS_HOME)/include -I$(CCI_HOME)/include
+ifneq ($(BOOST_ROOT),/usr)
+  CXXFLAGS += -isystem $(BOOST_ROOT)/include
+endif
 # RPATH (not RUNPATH) so these libraries win over an older CCI or SystemC
 # that happens to be on LD_LIBRARY_PATH.
-LDFLAGS    := -L$(SYS_LIBDIR) -L$(CCI_LIBDIR) -L$(BOOST_LIBDIR) \
+LDFLAGS    := -L$(SYS_LIBDIR) -L$(CCI_LIBDIR) \
               -Wl,--disable-new-dtags \
-              -Wl,-rpath,$(SYS_LIBDIR) -Wl,-rpath,$(CCI_LIBDIR) \
-              -Wl,-rpath,$(BOOST_LIBDIR)
+              -Wl,-rpath,$(SYS_LIBDIR) -Wl,-rpath,$(CCI_LIBDIR)
+ifneq ($(BOOST_ROOT),/usr)
+  LDFLAGS  += -L$(BOOST_LIBDIR) -Wl,-rpath,$(BOOST_LIBDIR)
+endif
 LIBS       := $(BUILD)/librvcore.a \
               $(ROOT)/virtual_memory/libvirtual_memory.a \
               $(ROOT)/pci/libpci.a \
