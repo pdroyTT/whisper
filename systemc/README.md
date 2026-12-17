@@ -10,7 +10,7 @@ Do three things:
 2. Connect the module to your memory and devices.
 3. Load your program and run the simulation.
 
-`DESIGN.md` explains how the model runs internally. This file is enough to build, test, and connect the wrapper.
+This file is enough to build, test, and connect the wrapper.
 
 Commands are relative to the Whisper repository, the directory that contains `GNUmakefile` and the `systemc` folder. SystemC, CCI, and Boost are installed separately. Point these three names at the directories you chose:
 
