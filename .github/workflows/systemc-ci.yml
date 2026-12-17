@@ -1,0 +1,79 @@
+name: SystemC Wrapper CI
+
+on:
+  push:
+    branches:
+      - whisper-with-systemc-wrapper
+      - master
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  systemc-tests:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            git \
+            libboost-program-options-dev \
+            liblz4-dev \
+            rapidjson-dev \
+            zlib1g-dev
+
+      - name: Cache SystemC 3.0.2 and CCI 1.0.2
+        id: cache-systemc
+        uses: actions/cache@v4
+        with:
+          path: |
+            /opt/systemc-3.0.2
+            /opt/systemc-cci-1.0.2
+          key: systemc-3.0.2-cci-1.0.2-ubuntu2404-cxx17
+
+      - name: Build and install SystemC 3.0.2 and CCI 1.0.2
+        if: steps.cache-systemc.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p /opt/systemc-3.0.2 /opt/systemc-cci-1.0.2
+          sudo chown -R "$(id -u):$(id -g)" /opt/systemc-3.0.2 /opt/systemc-cci-1.0.2
+
+          git clone --depth 1 --branch 3.0.2 https://github.com/accellera-official/systemc.git /tmp/systemc-src
+          cmake -S /tmp/systemc-src -B /tmp/systemc-build \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/opt/systemc-3.0.2 \
+            -DBUILD_SHARED_LIBS=ON
+          cmake --build /tmp/systemc-build -j"$(nproc)"
+          cmake --install /tmp/systemc-build
+
+          git clone --depth 1 --branch 1.0.2 https://github.com/accellera-official/cci.git /tmp/cci-src
+          cmake -S /tmp/cci-src -B /tmp/cci-build \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/opt/systemc-3.0.2 \
+            -DCMAKE_INSTALL_PREFIX=/opt/systemc-cci-1.0.2 \
+            -DCCI_BUILD_TESTS=OFF \
+            -DCCI_BUILD_EXAMPLES=OFF
+          cmake --build /tmp/cci-build -j"$(nproc)"
+          cmake --install /tmp/cci-build
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build Whisper core library
+        run: |
+          make -j"$(nproc)"
+
+      - name: Build and run SystemC wrapper tests and example
+        env:
+          SYS_HOME: /opt/systemc-3.0.2
+          CCI_HOME: /opt/systemc-cci-1.0.2
+          BOOST_ROOT: /usr
+        run: |
+          make -C systemc test
+          make -C systemc example
