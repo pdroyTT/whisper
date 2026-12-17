@@ -49,7 +49,7 @@ jobs:
           cmake --build /tmp/systemc-build -j"$(nproc)"
           cmake --install /tmp/systemc-build
 
-          git clone --depth 1 --branch 1.0.2 https://github.com/accellera-official/cci.git /tmp/cci-src
+          git clone --depth 1 --branch v1.0.2 https://github.com/accellera-official/cci.git /tmp/cci-src
           cmake -S /tmp/cci-src -B /tmp/cci-build \
             -DCMAKE_CXX_STANDARD=17 \
             -DCMAKE_BUILD_TYPE=Release \
