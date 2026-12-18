@@ -215,6 +215,9 @@ $(virtual_memory_lib): .FORCE
 
 all: $(BUILD_DIR)/$(PROJECT) $(BUILD_DIR)/$(PY_PROJECT)
 
+check: $(BUILD_DIR)/$(PROJECT)
+	$(MAKE) -C systemc test
+
 install: $(BUILD_DIR)/$(PROJECT)
 	@if test "." -ef "$(INSTALL_DIR)" -o "" == "$(INSTALL_DIR)" ; \
          then echo "INSTALL_DIR is not set or is same as current dir" ; \
@@ -235,7 +238,7 @@ clean:
 	$(if $(virtual_memory_build),$(MAKE) -C $(virtual_memory_build) clean;,)
 
 help:
-	@echo "Possible targets: $(BUILD_DIR)/$(PROJECT) $(BUILD_DIR)/$(PY_PROJECT) all install install-py clean"
+	@echo "Possible targets: $(BUILD_DIR)/$(PROJECT) $(BUILD_DIR)/$(PY_PROJECT) all check install install-py clean"
 	@echo "To compile for debug: make OFLAGS=-g"
 	@echo "To install: make INSTALL_DIR=<target> install"
 	@echo "To browse source code: make cscope"
@@ -245,4 +248,4 @@ cscope:
 
 .FORCE:
 
-.PHONY: all install install-py clean help cscope .FORCE
+.PHONY: all check install install-py clean help cscope .FORCE
