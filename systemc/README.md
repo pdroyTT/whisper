@@ -59,16 +59,45 @@ Install GCC, SystemC, CCI, and Boost with the [appendix](#appendix-install-gcc-s
 | `cannot find -lsystemc` or `cannot find -lcci` | Pass `SYS_HOME=...` and `CCI_HOME=...` on the `make` line inside `systemc/`. The `.so` files must be under `lib64` in those directories. |
 | `error while loading shared libraries: libboost_program_options.so.1.84.0` | The test starts, then the loader cannot find the shared Boost library. Check that `$BOOST_ROOT/lib/libboost_program_options.so.1.84.0` exists. The path is saved in the test program at link time. After changing `BOOST_ROOT`, rebuild: from `systemc/`, run `make clean`, then `make test` again with `SYS_HOME`, `CCI_HOME`, and `BOOST_ROOT`. |
 | `error while loading shared libraries: libsystemc` or `libcci` | The matching `.so` must be in the `lib64` directory you passed as `SYS_HOME` or `CCI_HOME`. Rebuild after changing either path. |
-| Undefined references to `sc_core::` or `sc_dt::` symbols inside `libcci.so` | CCI was built against a different SystemC. Rebuild CCI with `CMAKE_PREFIX_PATH` set to the same `SYS_HOME` you pass to `make`. |
+| Undefined references to `sc_core::` or `sc_dt::` symbols inside `libcci.so` | CCI was built against a different SystemC. Rebuild CCI with `CMAKE_PREFIX_PATH` and `SYSTEMC_HOME` set to the same `SYS_HOME` you pass to `make`. |
+| `Cannot find sc_ver.h` during CCI `cmake` configure | Pass `-DSYSTEMC_HOME="$SYS_HOME"` in addition to `-DCMAKE_PREFIX_PATH="$SYS_HOME"` when configuring CCI. |
+
+## Package layout
+
+The package ships the wrapper as source and Whisper core as prebuilt libraries. SystemC, CCI, and Boost are not included; install them as listed in [What you need](#what-you-need). Paths below are relative to the package root `ascalon-systemc-f-<version>/`.
+
+| Path | Contents |
+| --- | --- |
+| `README.md` | This file. |
+| `LICENSE`, `NOTICE` | Apache-2.0 license. NOTICE text is pending Legal. |
+| `VERSION` | The Whisper commit and wrapper commit the package was built from. `include/` and `lib/` must come from this commit. |
+| `include/` | Whisper headers at the commit in `VERSION`, with their subdirectories. Used with `-I` when compiling the wrapper and your platform. |
+| `lib/librvcore.a` | Whisper core. Replaces `build-Linux/librvcore.a` from Part 1, step 2. |
+| `lib/libvirtual_memory.a` | Virtual memory model. Replaces `virtual_memory/libvirtual_memory.a` in the link line. |
+| `lib/libpci.a` | PCI support. Replaces `pci/libpci.a` in the link line. |
+| `lib/softfloat.a` | Soft-float library. Replaces `third_party/softfloat/build/RISCV-GCC/softfloat.a` in the link line. |
+| `systemc/whisper_cluster.hpp`, `systemc/whisper_cluster.cpp` | The `whisper_cluster` SystemC/TLM-2.0 module. |
+| `systemc/whisper_hart.hpp`, `systemc/whisper_hart.cpp` | The hart wrapper used by `whisper_cluster`. |
+| `systemc/Makefile` | Builds the test and example programs. |
+| `systemc/test/` | Sources for `cluster_tb`, `prod_tb`, and `latency_tb`, plus `cci_presets.hpp`, `latency_stats.sh`, and `zephyr_tb.cpp`. |
+| `systemc/example/platform.cpp` | The example platform (Part 1, step 5). |
+| `systemc/zephyr/` | Optional. `build_hello.sh`, `hello.conf`, and `ram.overlay` for the Zephyr hello-world test (Part 1, step 6). |
+
+The libraries are built for x86_64 with FMA instructions (`-mfma`), so the CPU must support them.
+
+Part 1, step 2 and Part 2, step 7 use repository paths such as `build-Linux/librvcore.a`, `virtual_memory/libvirtual_memory.a`, `pci/libpci.a`, and `-I.`. In the package, use the `lib/` and `include/` paths from the table instead.
+
+The package does not include `DESIGN.md`, object files, the test and example binaries, `zephyr/build/`, or the repository's `build-Linux/` directory.
 
 ## Part 1. Run the tests
 
 Run commands from the repository root unless a step says `cd systemc`. `make` at the root builds Whisper. `make` in `systemc/` builds the wrapper tests. They are different makefiles.
 
-There are four test commands, all run from `systemc/`:
+There are five test commands. Four run from `systemc/`. `make check` runs from the repository root and runs `make test` for you, after it builds the Whisper library:
 
 | Command | What it runs | What a pass looks like |
 |---|---|---|
+| `make check` | From the repository root: builds `build-Linux/whisper`, then runs `make -C systemc test` | The same output as `make test` below |
 | `make test` | `cluster_tb`, `prod_tb`, then the latency script | `ALL TESTS PASSED`, `PRODUCTION TESTS PASSED`, and `LATENCY PASSED` once for each of 7 settings |
 | `make latency-test` | Only the latency script | `LATENCY PASSED` 7 times |
 | `make example` | The example platform, `example/platform` | `PLATFORM EXAMPLE PASSED` |
@@ -716,7 +745,8 @@ cmake -G "Unix Makefiles" -S . -B build \
   -DCMAKE_INSTALL_PREFIX="$CCI_HOME" \
   -DCMAKE_CXX_STANDARD=17 \
   -DCMAKE_INSTALL_LIBDIR=lib64 \
-  -DCMAKE_PREFIX_PATH="$SYS_HOME"
+  -DCMAKE_PREFIX_PATH="$SYS_HOME" \
+  -DSYSTEMC_HOME="$SYS_HOME"
 cmake --build build -j"$(nproc)"
 cmake --install build
 ```
