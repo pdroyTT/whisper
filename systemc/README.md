@@ -64,30 +64,24 @@ Install GCC, SystemC, CCI, and Boost with the [appendix](#appendix-install-gcc-s
 
 ## Package layout
 
-The package ships the wrapper as source and Whisper core as prebuilt libraries. SystemC, CCI, and Boost are not included; install them as listed in [What you need](#what-you-need). Paths below are relative to the package root `ascalon-systemc-f-<version>/`.
+The package ships the full Whisper source tree together with the `systemc/` wrapper, so you build Whisper and the wrapper directly with your own compiler. SystemC, CCI, and Boost are not included; install them as listed in [What you need](#what-you-need). Paths below are relative to the package root:
 
 | Path | Contents |
 | --- | --- |
-| `README.md` | This file. |
-| `LICENSE`, `NOTICE` | Apache-2.0 license. NOTICE text is pending Legal. |
-| `VERSION` | The Whisper commit and wrapper commit the package was built from. `include/` and `lib/` must come from this commit. |
-| `include/` | Whisper headers at the commit in `VERSION`, with their subdirectories. Used with `-I` when compiling the wrapper and your platform. |
-| `lib/librvcore.a` | Whisper core. Replaces `build-Linux/librvcore.a` from Part 1, step 2. |
-| `lib/libvirtual_memory.a` | Virtual memory model. Replaces `virtual_memory/libvirtual_memory.a` in the link line. |
-| `lib/libpci.a` | PCI support. Replaces `pci/libpci.a` in the link line. |
-| `lib/softfloat.a` | Soft-float library. Replaces `third_party/softfloat/build/RISCV-GCC/softfloat.a` in the link line. |
+| `GNUmakefile`, `pci/`, `virtual_memory/`, `third_party/`, and Whisper C++ sources/headers | Full Whisper source tree. Running `make` at the package root (Part 1, step 2) builds `build-Linux/librvcore.a`, `virtual_memory/libvirtual_memory.a`, `pci/libpci.a`, and `third_party/softfloat/build/RISCV-GCC/softfloat.a`. |
+| `systemc/README.md` | This file. |
 | `systemc/whisper_cluster.hpp`, `systemc/whisper_cluster.cpp` | The `whisper_cluster` SystemC/TLM-2.0 module. |
 | `systemc/whisper_hart.hpp`, `systemc/whisper_hart.cpp` | The hart wrapper used by `whisper_cluster`. |
 | `systemc/Makefile` | Builds the test and example programs. |
 | `systemc/test/` | Sources for `cluster_tb`, `prod_tb`, and `latency_tb`, plus `cci_presets.hpp`, `latency_stats.sh`, and `zephyr_tb.cpp`. |
 | `systemc/example/platform.cpp` | The example platform (Part 1, step 5). |
 | `systemc/zephyr/` | Optional. `build_hello.sh`, `hello.conf`, and `ram.overlay` for the Zephyr hello-world test (Part 1, step 6). |
+| `LICENSE`, `Third-Party_Notices.txt` | Apache-2.0 license and third-party notices. |
+| `documentation/` | Package documentation. |
 
-The libraries are built for x86_64 with FMA instructions (`-mfma`), so the CPU must support them.
+The commands in Part 1 and Part 2 run as written from the package root.
 
-Part 1, step 2 and Part 2, step 7 use repository paths such as `build-Linux/librvcore.a`, `virtual_memory/libvirtual_memory.a`, `pci/libpci.a`, and `-I.`. In the package, use the `lib/` and `include/` paths from the table instead.
-
-The package does not include `DESIGN.md`, object files, the test and example binaries, `zephyr/build/`, or the repository's `build-Linux/` directory.
+The package does not include `systemc/DESIGN.md`, object files, the test and example binaries, `systemc/zephyr/build/`, or `build-Linux/`.
 
 ## Part 1. Run the tests
 

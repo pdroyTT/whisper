@@ -33,11 +33,6 @@ else
   EXTRA_LIBS := -lpthread -lm -lz -ldl -static-libstdc++ -lrt -lutil
 endif
 
-# Needed to link against boost libraries which were compiled using older ABI
-ifeq ($(BOOST_ROOT), /tools_vendor/FOSS/boost/1.82)
-  CPPFLAGS += -D_GLIBCXX_USE_CXX11_ABI=0
-endif
-
 VIRT_MEM := 1
 ifeq ($(VIRT_MEM), 1)
   virtual_memory_build := $(wildcard $(shell pwd)/virtual_memory/)

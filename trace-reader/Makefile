@@ -3,11 +3,6 @@ CXXFLAGS += -I. -I../ -I$(BOOST_ROOT)/include -std=c++20 $(OFLAGS) -fPIC -Wall -
 
 BOOST_LIB_DIR := $(BOOST_ROOT)/lib
 
-# Needed to link against boost libraries which were compiled using older ABI
-ifeq ($(BOOST_ROOT), /tools_vendor/FOSS/boost/1.82)
-  CXXFLAGS += -D_GLIBCXX_USE_CXX11_ABI=0
-endif
-
 # Set to zero if the boost_iostreams library is not compiled with bzip2.
 WITH_BZIP2 = 1
 
